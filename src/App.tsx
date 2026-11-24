@@ -25,10 +25,25 @@ interface TranscriptSegment {
 
 type AppLanguage = 'id' | 'en';
 type TranslationKey = keyof typeof translations.id;
-type ScreenWakeLock = { release: () => Promise<void> };
+
+interface WritableFileStream {
+  write: (data: Blob | string) => Promise<void>;
+  close: () => Promise<void>;
+}
+
+interface OutputFileHandle {
+  createWritable: () => Promise<WritableFileStream>;
+}
+
+interface OutputDirectoryHandle {
+  name: string;
+  getFileHandle: (name: string, options?: { create?: boolean }) => Promise<OutputFileHandle>;
+  queryPermission?: (descriptor: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
+  requestPermission?: (descriptor: { mode: 'read' | 'readwrite' }) => Promise<PermissionState>;
+}
 
 interface WindowWithFileSystemAccess extends Window {
-  showDirectoryPicker?: () => Promise<FileSystemDirectoryHandle>;
+  showDirectoryPicker?: (options?: { mode?: 'read' | 'readwrite' }) => Promise<OutputDirectoryHandle>;
 }
 
 const translations = {
@@ -418,29 +433,6 @@ const createTranscriptSegment = (
   };
 };
 
-const getSpeechWords = (text: string) =>
-  Array.from(text.matchAll(/[\p{L}\p{N}]+/gu), (match) => match[0].toLocaleLowerCase());
-
-const stripCommittedSpeechPrefix = (text: string, committedWords: string[]) => {
-  if (!committedWords.length) return text.trim();
-  const matches = Array.from(text.matchAll(/[\p{L}\p{N}]+/gu));
-  const maxOverlap = Math.min(committedWords.length, matches.length);
-  for (let overlap = maxOverlap; overlap >= 4; overlap -= 1) {
-    const offsetStart = committedWords.length - overlap;
-    let matchesOffset = true;
-    for (let index = 0; index < overlap; index += 1) {
-      if (matches[index][0].toLocaleLowerCase() !== committedWords[offsetStart + index]) {
-        matchesOffset = false;
-        break;
-      }
-    }
-    if (!matchesOffset) continue;
-    const end = (matches[overlap - 1].index ?? 0) + matches[overlap - 1][0].length;
-    return text.slice(end).trim().replace(/^[\s,.;:!?-]+/, '');
-  }
-  return text.trim();
-};
-
 const transcriptToSegments = (value: string): TranscriptSegment[] => value
   .split(/\n/)
   .map((line) => {
@@ -596,9 +588,11 @@ type FileKind = 'audio' | 'image' | 'pdf' | 'text' | 'office';
 
 const getFileExtension = (file: File) => file.name.split('.').pop()?.toLowerCase() || '';
 
+const AUDIO_EXTENSIONS = ['mp3', 'm4a', 'wav', 'ogg', 'webm', 'aac', 'opus', 'amr', '3gp', 'flac'];
+
 const getFileKind = (file: File): FileKind | null => {
   const extension = getFileExtension(file);
-  if (['mp3', 'm4a', 'wav', 'ogg', 'webm'].includes(extension || '')) return 'audio';
+  if (AUDIO_EXTENSIONS.includes(extension)) return 'audio';
   if (['jpg', 'jpeg', 'png', 'webp'].includes(extension || '')) return 'image';
   if (extension === 'pdf') return 'pdf';
   if (['txt', 'csv'].includes(extension)) return 'text';
@@ -615,6 +609,11 @@ const getInlineMimeType = (file: File) => {
     wav: 'audio/wav',
     ogg: 'audio/ogg',
     webm: 'audio/webm',
+    aac: 'audio/aac',
+    opus: 'audio/opus',
+    amr: 'audio/amr',
+    '3gp': 'audio/3gpp',
+    flac: 'audio/flac',
     jpg: 'image/jpeg',
     jpeg: 'image/jpeg',
     png: 'image/png',
@@ -940,12 +939,15 @@ const normalizeStoredMeeting = (value: unknown): Meeting | null => {
 };
 
 const openMeetingDatabase = (): Promise<IDBDatabase> => new Promise((resolve, reject) => {
-  const request = window.indexedDB.open(MEETING_DATABASE, 3);
+  const request = window.indexedDB.open(MEETING_DATABASE, 4);
   request.onupgradeneeded = () => {
     const database = request.result;
     if (!database.objectStoreNames.contains(SESSIONS_STORE)) {
       const store = database.createObjectStore(SESSIONS_STORE, { keyPath: 'key' });
       store.createIndex('namespace', 'namespace', { unique: false });
+    }
+    if (!database.objectStoreNames.contains('app_meta_store')) {
+      database.createObjectStore('app_meta_store', { keyPath: 'key' });
     }
     if (database.objectStoreNames.contains('invitation_keys_store')) {
       database.deleteObjectStore('invitation_keys_store');
@@ -1188,18 +1190,6 @@ const storeMeetingAudio = async (namespace: string, meetingId: string, audioBlob
   }
 };
 
-const downloadAudioBlobLocally = async (audioBlob: Blob, sessionName: string): Promise<void> => {
-  const fileName = `ABBA_AutoSave_${sessionName}.webm`;
-  const url = URL.createObjectURL(audioBlob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = fileName;
-  document.body.appendChild(anchor);
-  anchor.click();
-  document.body.removeChild(anchor);
-  URL.revokeObjectURL(url);
-};
-
 const clearCompletedAudioBlobs = async (namespace: string): Promise<number> => {
   const database = await openMeetingDatabase();
   let cleared = 0;
@@ -1359,6 +1349,138 @@ const isAuthSession = (value: unknown): value is AuthSession => {
     && (session.expiresAt === null || typeof session.expiresAt === 'number');
 };
 
+type ToastKind = 'success' | 'info' | 'warning' | 'error';
+
+interface ToastEntry {
+  id: string;
+  message: string;
+  type: ToastKind;
+}
+
+interface OutputHistoryEntry {
+  id: string;
+  fileName: string;
+  time: string;
+  size: string;
+}
+
+interface AppMetaRecord {
+  key: string;
+  selectedMeetingId: string | null;
+  updatedAt: number;
+}
+
+const APP_META_STORE = 'app_meta_store';
+const MEETINGS_SNAPSHOT_PREFIX = 'abba_meetings_state_';
+const SELECTED_MEETING_PREFIX = 'abba_selected_meeting_';
+const OUTPUT_HISTORY_STORAGE = 'abba_output_history';
+const LANGUAGE_STORAGE = 'abba_app_language';
+
+const ACCEPTED_INGEST_EXTENSIONS = [
+  '.mp3', '.m4a', '.wav', '.ogg', '.webm', '.aac', '.opus', '.amr', '.3gp', '.flac',
+  '.jpg', '.jpeg', '.png', '.webp', '.pdf', '.txt', '.csv', '.docx', '.xlsx', '.pptx'
+];
+
+const shiftTimestamp = (timestamp: string, offsetSeconds: number) => {
+  const parts = timestamp.split(':').map((part) => Number(part));
+  let total = 0;
+  for (const part of parts) total = total * 60 + (Number.isFinite(part) ? part : 0);
+  return formatAudioTimestamp(total + offsetSeconds);
+};
+
+const sanitizeFileName = (value: string) =>
+  value.replace(/[\\/:*?"<>|]+/g, '-').replace(/\s+/g, '_').replace(/_+/g, '_').slice(0, 60) || 'Sesi';
+
+const fileStamp = () => new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+
+const downloadBlobFile = (data: Blob | string, fileName: string) => {
+  const blob = typeof data === 'string' ? new Blob([data], { type: 'application/json' }) : data;
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = fileName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+};
+
+const ensureDirectoryPermission = async (handle: OutputDirectoryHandle): Promise<boolean> => {
+  if (!handle.queryPermission) return true;
+  const current = await handle.queryPermission({ mode: 'readwrite' });
+  if (current === 'granted') return true;
+  if (!handle.requestPermission) return false;
+  return (await handle.requestPermission({ mode: 'readwrite' })) === 'granted';
+};
+
+const writeFileToDirectory = async (
+  handle: OutputDirectoryHandle,
+  fileName: string,
+  data: Blob | string
+) => {
+  const fileHandle = await handle.getFileHandle(fileName, { create: true });
+  const writable = await fileHandle.createWritable();
+  await writable.write(data);
+  await writable.close();
+};
+
+const loadAppMeta = async (namespace: string): Promise<AppMetaRecord | null> => {
+  const database = await openMeetingDatabase();
+  try {
+    if (!database.objectStoreNames.contains(APP_META_STORE)) return null;
+    return await new Promise<AppMetaRecord | null>((resolve, reject) => {
+      const request = database.transaction(APP_META_STORE, 'readonly')
+        .objectStore(APP_META_STORE)
+        .get(namespace);
+      request.onsuccess = () => resolve((request.result as AppMetaRecord | undefined) ?? null);
+      request.onerror = () => reject(request.error || new Error('Meta aplikasi tidak dapat dibaca.'));
+    });
+  } finally {
+    database.close();
+  }
+};
+
+const saveAppMeta = async (record: AppMetaRecord): Promise<void> => {
+  const database = await openMeetingDatabase();
+  try {
+    if (!database.objectStoreNames.contains(APP_META_STORE)) return;
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction(APP_META_STORE, 'readwrite');
+      transaction.objectStore(APP_META_STORE).put(record);
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error || new Error('Meta aplikasi gagal disimpan.'));
+      transaction.onabort = () => reject(transaction.error || new Error('Penyimpanan meta dibatalkan.'));
+    });
+  } finally {
+    database.close();
+  }
+};
+
+const deleteStoredAudio = async (namespace: string, meetingId: string): Promise<void> => {
+  const database = await openMeetingDatabase();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction(SESSIONS_STORE, 'readwrite');
+      const store = transaction.objectStore(SESSIONS_STORE);
+      const key = `${namespace}:${meetingId}`;
+      const request = store.get(key);
+      request.onsuccess = () => {
+        const record = request.result as StoredSessionRecord | undefined;
+        if (!record) return;
+        const { audioBlob: _discarded, ...rest } = record;
+        void _discarded;
+        store.put(rest);
+      };
+      request.onerror = () => reject(request.error || new Error('Audio sesi tidak dapat dibaca.'));
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error || new Error('Audio sesi gagal dihapus.'));
+      transaction.onabort = () => reject(transaction.error || new Error('Penghapusan audio dibatalkan.'));
+    });
+  } finally {
+    database.close();
+  }
+};
+
 export default function App() {
   const [registry, setRegistry] = useState<TokenRecord[]>([]);
   const [auth, setAuth] = useState<AuthSession | null>(null);
@@ -1372,6 +1494,148 @@ export default function App() {
   const lockSeconds = clockNow > 0
     ? Math.max(0, Math.ceil((lockedUntil - clockNow) / 1000))
     : lockedUntil > 0 ? 60 : 0;
+
+  const [language, setLanguage] = useState<AppLanguage>(() =>
+    localStorage.getItem(LANGUAGE_STORAGE) === 'en' ? 'en' : 'id'
+  );
+  const t = useCallback((key: TranslationKey): string => translations[language][key], [language]);
+
+  const [meetings, setMeetings] = useState<Meeting[]>([]);
+  const [meetingsLoaded, setMeetingsLoaded] = useState(false);
+  const [selectedMeetingId, setSelectedMeetingId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [toasts, setToasts] = useState<ToastEntry[]>([]);
+
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showShareModal, setShowShareModal] = useState(false);
+  const [newTitle, setNewTitle] = useState('');
+  const [newDesc, setNewDesc] = useState('');
+  const [createLoading, setCreateLoading] = useState(false);
+
+  const [geminiApiKey, setGeminiApiKey] = useState('');
+  const [apiKeyDraft, setApiKeyDraft] = useState('');
+  const [newTokenCode, setNewTokenCode] = useState('');
+  const [newTokenDuration, setNewTokenDuration] = useState<'never' | '7' | '30'>('never');
+  const [generatedToken, setGeneratedToken] = useState('');
+  const [rotatedMasterToken, setRotatedMasterToken] = useState('');
+  const [masterTokenDraft, setMasterTokenDraft] = useState('');
+  const [tokenManagerError, setTokenManagerError] = useState('');
+
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [recordingError, setRecordingError] = useState('');
+  const [isSyncingAudio, setIsSyncingAudio] = useState(false);
+  const [audioUrl, setAudioUrl] = useState<string | null>(null);
+  const [audioVersion, setAudioVersion] = useState(0);
+  const [audioBlobSizes, setAudioBlobSizes] = useState<Record<string, number>>({});
+
+  const [storageUsageBytes, setStorageUsageBytes] = useState<number | null>(null);
+  const [storageQuotaBytes, setStorageQuotaBytes] = useState<number | null>(null);
+  const [storageEstimateUnavailable, setStorageEstimateUnavailable] = useState(false);
+  const [outputFolderHandle, setOutputFolderHandle] = useState<OutputDirectoryHandle | null>(null);
+  const [outputHistory, setOutputHistory] = useState<OutputHistoryEntry[]>(() => {
+    try {
+      const saved = localStorage.getItem(OUTPUT_HISTORY_STORAGE);
+      const parsed: unknown = saved ? JSON.parse(saved) : null;
+      return Array.isArray(parsed)
+        ? parsed.filter((entry): entry is OutputHistoryEntry =>
+          Boolean(entry && typeof entry === 'object'
+            && typeof (entry as OutputHistoryEntry).id === 'string'
+            && typeof (entry as OutputHistoryEntry).fileName === 'string'))
+        : [];
+    } catch {
+      return [];
+    }
+  });
+  const [lastBackupAt, setLastBackupAt] = useState<number | null>(() => {
+    const saved = localStorage.getItem(LAST_BACKUP_STORAGE);
+    const parsed = saved === null ? NaN : Number(saved);
+    return Number.isFinite(parsed) ? parsed : null;
+  });
+
+  const [segments, setSegments] = useState<TranscriptSegment[]>([]);
+  const [transcriptDraft, setTranscriptDraft] = useState('');
+  const [transcriptMode, setTranscriptMode] = useState<'review' | 'edit'>('review');
+  const [showAmbiguities, setShowAmbiguities] = useState(false);
+  const [correctionSegmentId, setCorrectionSegmentId] = useState<string | null>(null);
+  const [correctionDraft, setCorrectionDraft] = useState('');
+  const [isCorrecting, setIsCorrecting] = useState(false);
+  const [summaryStyle, setSummaryStyle] = useState<SummaryStyle>('executive');
+  const [isGeneratingNotes, setIsGeneratingNotes] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [sharePreset, setSharePreset] = useState<'all' | 'summary' | 'points' | 'actions'>('all');
+  const [shareConfig, setShareConfig] = useState({ summary: true, points: true, actions: true, transcript: false });
+
+  const [captureFiles, setCaptureFiles] = useState<CaptureFile[]>([]);
+  const [isIngesting, setIsIngesting] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [isUploadOpen, setIsUploadOpen] = useState(true);
+  const [isOnline, setIsOnline] = useState(() => navigator.onLine);
+
+  const backupRestoreRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const analyserFrameRef = useRef<number | null>(null);
+  const recordingIntervalRef = useRef<number | null>(null);
+  const reviewListRef = useRef<HTMLDivElement | null>(null);
+  const meetingsRef = useRef<Meeting[]>([]);
+  const outputFolderRef = useRef<OutputDirectoryHandle | null>(null);
+  useEffect(() => {
+    meetingsRef.current = meetings;
+  }, [meetings]);
+
+  useEffect(() => {
+    outputFolderRef.current = outputFolderHandle;
+  }, [outputFolderHandle]);
+
+  const pushToast = useCallback((message: string, type: ToastKind = 'info') => {
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((previous) => [...previous, { id, message, type }]);
+    window.setTimeout(() => {
+      setToasts((previous) => previous.filter((toast) => toast.id !== id));
+    }, 4500);
+  }, []);
+
+  const selectedMeeting = meetings.find((meeting) => meeting.id === selectedMeetingId) ?? null;
+  const executiveSummary = selectedMeeting?.executive_summary ?? '';
+  const keyPoints = selectedMeeting?.key_points ?? [];
+  const actionItems = selectedMeeting?.action_items ?? [];
+  const filteredMeetings = meetings.filter((meeting) => {
+    const query = searchQuery.trim().toLowerCase();
+    if (!query) return true;
+    return meeting.title.toLowerCase().includes(query)
+      || (meeting.description ?? '').toLowerCase().includes(query);
+  });
+  const activeMasterCount = registry.filter((record) => record.role === 'MASTER' && record.active).length;
+  const ambiguousSegments = segments.filter((segment) => segment.isAmbiguous);
+  const backupReminder = lastBackupAt !== null && Date.now() - lastBackupAt > 7 * 24 * 60 * 60 * 1000;
+
+  const updateMeeting = useCallback((meetingId: string, patch: Partial<Meeting>) => {
+    setMeetings((previous) => previous.map((meeting) =>
+      meeting.id === meetingId ? { ...meeting, ...patch } : meeting));
+  }, []);
+
+  useEffect(() => {
+    localStorage.setItem(LANGUAGE_STORAGE, language);
+  }, [language]);
+
+  useEffect(() => {
+    const update = () => setIsOnline(navigator.onLine);
+    window.addEventListener('online', update);
+    window.addEventListener('offline', update);
+    return () => {
+      window.removeEventListener('online', update);
+      window.removeEventListener('offline', update);
+    };
+  }, []);
+
+  useEffect(() => {
+    localStorage.setItem(OUTPUT_HISTORY_STORAGE, JSON.stringify(outputHistory.slice(0, 40)));
+  }, [outputHistory]);
 
   useEffect(() => {
     let active = true;
@@ -1482,6 +1746,182 @@ export default function App() {
     return () => window.clearTimeout(timeout);
   }, [auth]);
 
+  useEffect(() => {
+    if (!auth) {
+      setMeetings([]);
+      setSelectedMeetingId(null);
+      setMeetingsLoaded(false);
+      return;
+    }
+    let active = true;
+    const space = getSessionNamespace(auth);
+    const snapshotKey = `${MEETINGS_SNAPSHOT_PREFIX}${space}`;
+    const selectedKey = `${SELECTED_MEETING_PREFIX}${space}`;
+    const load = async () => {
+      let stored: Meeting[] = [];
+      try {
+        stored = await migrateLegacySessions(space, getLegacyMeetingsStorageKey(auth), true);
+      } catch (error) {
+        console.error('Migrasi sesi lama gagal:', error);
+        try {
+          stored = (await loadStoredSessions(space)).map((record) => record.meeting);
+        } catch (fallbackError) {
+          console.error('Data IndexedDB tidak dapat dibaca:', fallbackError);
+        }
+      }
+      const byId = new Map(stored.map((meeting) => [meeting.id, meeting]));
+      const snapshot = localStorage.getItem(snapshotKey);
+      if (snapshot) {
+        try {
+          const parsed: unknown = JSON.parse(snapshot);
+          if (Array.isArray(parsed)) {
+            parsed.forEach((item) => {
+              const meeting = normalizeStoredMeeting(item);
+              if (meeting && !byId.has(meeting.id)) byId.set(meeting.id, meeting);
+            });
+          }
+        } catch (error) {
+          console.error('Snapshot rapat di localStorage tidak valid:', error);
+        }
+      }
+      const next = [...byId.values()].sort(
+        (left, right) => Date.parse(right.meeting_date) - Date.parse(left.meeting_date)
+      );
+      let restoreId: string | null = localStorage.getItem(selectedKey);
+      if (!restoreId) {
+        try {
+          const meta = await loadAppMeta(space);
+          restoreId = meta?.selectedMeetingId ?? null;
+        } catch (error) {
+          console.error('Meta sesi aktif tidak dapat dibaca:', error);
+        }
+      }
+      if (!active) return;
+      setMeetings(next);
+      setSelectedMeetingId(restoreId && next.some((meeting) => meeting.id === restoreId) ? restoreId : null);
+      setMeetingsLoaded(true);
+    };
+    void load();
+    return () => { active = false; };
+  }, [auth]);
+
+  useEffect(() => {
+    if (!auth || !meetingsLoaded) return;
+    const space = getSessionNamespace(auth);
+    try {
+      localStorage.setItem(`${MEETINGS_SNAPSHOT_PREFIX}${space}`, JSON.stringify(meetings));
+    } catch (error) {
+      console.error('Snapshot rapat gagal disimpan ke localStorage:', error);
+    }
+    void saveMeetingsToIndexedDB(space, meetings)
+      .catch((error) => console.error('Sinkronisasi rapat ke IndexedDB gagal:', error));
+  }, [auth, meetings, meetingsLoaded]);
+
+  useEffect(() => {
+    if (!auth) return;
+    const space = getSessionNamespace(auth);
+    const selectedKey = `${SELECTED_MEETING_PREFIX}${space}`;
+    if (selectedMeetingId) localStorage.setItem(selectedKey, selectedMeetingId);
+    else localStorage.removeItem(selectedKey);
+    void saveAppMeta({ key: space, selectedMeetingId, updatedAt: Date.now() })
+      .catch((error) => console.error('Sesi aktif gagal disimpan:', error));
+  }, [auth, selectedMeetingId]);
+
+  useEffect(() => {
+    if (!auth) {
+      setGeminiApiKey('');
+      setApiKeyDraft('');
+      return;
+    }
+    const stored = localStorage.getItem(getApiKeyStorageKey(auth))
+      ?? localStorage.getItem(LEGACY_GEMINI_API_KEY_STORAGE)
+      ?? '';
+    setGeminiApiKey(stored);
+    setApiKeyDraft('');
+  }, [auth]);
+
+  useEffect(() => {
+    if (!auth) return;
+    let active = true;
+    const load = async () => {
+      const sizes: Record<string, number> = {};
+      for (const meeting of meetingsRef.current) {
+        try {
+          const blob = await getMeetingAudio(getSessionNamespace(auth), meeting.id);
+          if (blob) sizes[meeting.id] = blob.size;
+        } catch (error) {
+          console.error('Ukuran audio sesi tidak dapat dibaca:', error);
+        }
+      }
+      if (active) setAudioBlobSizes(sizes);
+    };
+    void load();
+    return () => { active = false; };
+  }, [auth, meetings, audioVersion]);
+
+  const refreshStorageEstimate = useCallback(async () => {
+    if (!navigator.storage || typeof navigator.storage.estimate !== 'function') {
+      setStorageEstimateUnavailable(true);
+      return;
+    }
+    try {
+      const estimate = await navigator.storage.estimate();
+      setStorageUsageBytes(estimate.usage ?? 0);
+      setStorageQuotaBytes(estimate.quota ?? null);
+      setStorageEstimateUnavailable(false);
+    } catch (error) {
+      console.error('Estimasi penyimpanan tidak tersedia:', error);
+      setStorageEstimateUnavailable(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshStorageEstimate();
+  }, [refreshStorageEstimate, audioVersion]);
+
+  useEffect(() => {
+    if (!selectedMeetingId) {
+      setSegments([]);
+      setTranscriptDraft('');
+      setCorrectionSegmentId(null);
+      return;
+    }
+    const meeting = meetingsRef.current.find((item) => item.id === selectedMeetingId);
+    const text = meeting?.transcript ?? '';
+    setSegments(text ? transcriptToSegments(text) : []);
+    setTranscriptDraft(text);
+    setCorrectionSegmentId(null);
+  }, [selectedMeetingId]);
+
+  useEffect(() => {
+    let active = true;
+    let objectUrl: string | null = null;
+    setAudioUrl(null);
+    if (!auth || !selectedMeetingId) return undefined;
+    const load = async () => {
+      try {
+        const blob = await getMeetingAudio(getSessionNamespace(auth), selectedMeetingId);
+        if (!active || !blob) return;
+        objectUrl = URL.createObjectURL(blob);
+        setAudioUrl(objectUrl);
+      } catch (error) {
+        console.error('Audio sesi tidak dapat dimuat:', error);
+      }
+    };
+    void load();
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [auth, selectedMeetingId, audioVersion]);
+
+  useEffect(() => () => {
+    if (recordingIntervalRef.current !== null) window.clearInterval(recordingIntervalRef.current);
+    if (analyserFrameRef.current !== null) window.cancelAnimationFrame(analyserFrameRef.current);
+    mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+    void audioContextRef.current?.close();
+  }, []);
+
   const handleLogin = async (event: React.FormEvent) => {
     event.preventDefault();
     if (lockedUntil > Date.now()) return;
@@ -1529,6 +1969,7 @@ export default function App() {
     setAuth(null);
     setLoginToken('');
     setLoginMessage(message);
+    setSelectedMeetingId(null);
   };
 
   const saveRegistry = (nextRegistry: TokenRecord[]) => {
@@ -1562,6 +2003,760 @@ export default function App() {
     setAuth(newAuth);
   };
 
+  const generateRandomAccessToken = () => {
+    const block = () => Math.random().toString(36).slice(2, 6).toUpperCase();
+    return `ABBA-${block()}-${block()}`;
+  };
+
+  const createAccessToken = async () => {
+    const code = newTokenCode.trim();
+    setTokenManagerError('');
+    if (code.length < 4) {
+      setTokenManagerError('Kode token minimal 4 karakter.');
+      return;
+    }
+    try {
+      const hash = await hashTokenSHA256(code);
+      if (registry.some((record) => record.hash === hash)) {
+        setTokenManagerError('Kode token sudah terdaftar.');
+        return;
+      }
+      const durationMs = newTokenDuration === 'never' ? null : Number(newTokenDuration) * 24 * 60 * 60 * 1000;
+      const nextRegistry: TokenRecord[] = [...registry, {
+        id: crypto.randomUUID(),
+        hash,
+        label: code.toUpperCase(),
+        role: 'OPERATOR',
+        expiresAt: durationMs === null ? null : Date.now() + durationMs,
+        active: true
+      }];
+      saveRegistry(nextRegistry);
+      setGeneratedToken(code.toUpperCase());
+      setNewTokenCode('');
+      pushToast('Token akses berhasil dibuat.', 'success');
+    } catch (error) {
+      setTokenManagerError(error instanceof Error ? error.message : 'Token gagal dibuat.');
+    }
+  };
+
+  const toggleAccessToken = (recordId: string) => {
+    saveRegistry(registry.map((record) => record.id === recordId
+      ? { ...record, active: !record.active }
+      : record));
+  };
+
+  const removeAccessToken = (recordId: string) => {
+    saveRegistry(registry.filter((record) => record.id !== recordId));
+  };
+
+  const rotateCurrentMasterToken = async () => {
+    const code = masterTokenDraft.trim();
+    setTokenManagerError('');
+    if (code.length < 4) {
+      setTokenManagerError('Kode token Master minimal 4 karakter.');
+      return;
+    }
+    try {
+      const hash = await hashTokenSHA256(code);
+      await rotateMasterToken(hash);
+      setRotatedMasterToken(code.toUpperCase());
+      setMasterTokenDraft('');
+    } catch (error) {
+      setTokenManagerError(error instanceof Error ? error.message : 'Token Master gagal diubah.');
+    }
+  };
+
+  const copyGeneratedToken = async (token: string) => {
+    try {
+      await navigator.clipboard.writeText(token);
+      pushToast(t('copied'), 'success');
+    } catch (error) {
+      console.error('Token gagal disalin:', error);
+      pushToast('Token gagal disalin ke clipboard.', 'error');
+    }
+  };
+
+  const saveGeminiApiKey = () => {
+    if (!auth) return;
+    const key = apiKeyDraft.trim();
+    if (!key) {
+      pushToast(t('keyPlaceholderEmpty'), 'warning');
+      return;
+    }
+    localStorage.setItem(getApiKeyStorageKey(auth), key);
+    setGeminiApiKey(key);
+    setApiKeyDraft('');
+    pushToast(t('keyActive'), 'success');
+  };
+
+  const removeGeminiApiKey = () => {
+    if (!auth) return;
+    localStorage.removeItem(getApiKeyStorageKey(auth));
+    localStorage.removeItem(LEGACY_GEMINI_API_KEY_STORAGE);
+    setGeminiApiKey('');
+    setApiKeyDraft('');
+    pushToast(t('keyInactive'), 'info');
+  };
+
+  const openCreateMeetingModal = () => {
+    setNewTitle('');
+    setNewDesc('');
+    setShowCreateModal(true);
+  };
+
+  const handleCreateMeeting = (event: React.FormEvent) => {
+    event.preventDefault();
+    const title = newTitle.trim();
+    if (!title) return;
+    setCreateLoading(true);
+    const meeting: Meeting = {
+      id: crypto.randomUUID(),
+      title,
+      description: newDesc.trim() || null,
+      meeting_date: new Date().toISOString(),
+      status: 'draft',
+      transcript: '',
+      executive_summary: '',
+      key_points: [],
+      action_items: [],
+      speakers: []
+    };
+    setMeetings((previous) => [meeting, ...previous]);
+    setSelectedMeetingId(meeting.id);
+    setShowCreateModal(false);
+    setNewTitle('');
+    setNewDesc('');
+    setCreateLoading(false);
+    pushToast(t('createMeeting'), 'success');
+  };
+
+  const deleteMeeting = (meetingId: string) => {
+    const meeting = meetings.find((item) => item.id === meetingId);
+    if (!meeting) return;
+    if (!window.confirm(`${t('deleteMeeting')} "${meeting.title}"?`)) return;
+    setMeetings((previous) => previous.filter((item) => item.id !== meetingId));
+    if (selectedMeetingId === meetingId) setSelectedMeetingId(null);
+    pushToast(`${t('deleteMeeting')}: ${meeting.title}`, 'info');
+  };
+
+  const openMeetingDetail = (meeting: Meeting) => {
+    setSelectedMeetingId(meeting.id);
+  };
+
+  const toggleTaskDone = (index: number) => {
+    if (!selectedMeeting) return;
+    const nextItems = (selectedMeeting.action_items ?? []).map((item, itemIndex) =>
+      itemIndex === index ? { ...item, done: !item.done } : item);
+    updateMeeting(selectedMeeting.id, { action_items: nextItems });
+  };
+
+  const persistTranscript = (nextSegments: TranscriptSegment[]) => {
+    setSegments(nextSegments);
+    const text = segmentsToTranscript(nextSegments);
+    setTranscriptDraft(text);
+    if (selectedMeetingId) updateMeeting(selectedMeetingId, { transcript: text });
+  };
+
+  const saveCorrection = () => {
+    if (!correctionSegmentId) return;
+    const nextSegments = segments.map((segment) => segment.id === correctionSegmentId
+      ? { ...segment, text: correctionDraft.trim() || segment.text, isAmbiguous: false, confidence: 1 }
+      : segment);
+    persistTranscript(nextSegments);
+    setCorrectionSegmentId(null);
+    setCorrectionDraft('');
+  };
+
+  const markSegmentValid = () => {
+    if (!correctionSegmentId) return;
+    persistTranscript(segments.map((segment) => segment.id === correctionSegmentId
+      ? { ...segment, isAmbiguous: false, confidence: 1 }
+      : segment));
+    setCorrectionSegmentId(null);
+    setCorrectionDraft('');
+  };
+
+  const startMeter = (stream: MediaStream) => {
+    if (analyserFrameRef.current !== null) window.cancelAnimationFrame(analyserFrameRef.current);
+    try {
+      const context = new AudioContext();
+      audioContextRef.current = context;
+      const source = context.createMediaStreamSource(stream);
+      const analyser = context.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      const tick = () => {
+        analyser.getByteFrequencyData(data);
+        analyserFrameRef.current = window.requestAnimationFrame(tick);
+      };
+      analyserFrameRef.current = window.requestAnimationFrame(tick);
+    } catch (error) {
+      console.error('Audio meter tidak tersedia:', error);
+    }
+  };
+
+  const stopMeter = () => {
+    if (analyserFrameRef.current !== null) {
+      window.cancelAnimationFrame(analyserFrameRef.current);
+      analyserFrameRef.current = null;
+    }
+    void audioContextRef.current?.close().catch(() => undefined);
+    audioContextRef.current = null;
+  };
+
+  const exportSessionFiles = async (meeting: Meeting, audioBlob: Blob | null) => {
+    const base = `ABBA_${sanitizeFileName(meeting.title)}_${fileStamp()}`;
+    const files: { name: string; data: Blob | string }[] = [];
+    if (audioBlob) files.push({ name: `${base}.webm`, data: audioBlob });
+    files.push({
+      name: `${base}.abba.json`,
+      data: JSON.stringify({
+        format: 'abba-meeting-session',
+        version: 1,
+        exported_at: new Date().toISOString(),
+        meeting
+      }, null, 2)
+    });
+
+    let writtenToFolder = false;
+    let folderName = '';
+    const folderHandle = outputFolderRef.current;
+    if (folderHandle) {
+      try {
+        if (await ensureDirectoryPermission(folderHandle)) {
+          for (const file of files) {
+            await writeFileToDirectory(folderHandle, file.name, file.data);
+          }
+          writtenToFolder = true;
+          folderName = folderHandle.name;
+        }
+      } catch (error) {
+        console.error('Penulisan ke folder output gagal:', error);
+      }
+    }
+    if (!writtenToFolder) {
+      for (const file of files) downloadBlobFile(file.data, file.name);
+    }
+
+    const entries: OutputHistoryEntry[] = files.map((file) => ({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      fileName: file.name,
+      time: new Date().toLocaleTimeString(language === 'id' ? 'id-ID' : 'en-US'),
+      size: formatFileSize(typeof file.data === 'string'
+        ? new Blob([file.data]).size
+        : file.data.size)
+    }));
+    setOutputHistory((previous) => [...entries, ...previous].slice(0, 40));
+    pushToast(writtenToFolder
+      ? `${t('folderSelected')} ${folderName}`
+      : t('downloadStarted'), 'success');
+  };
+
+  const finishRecording = async (chunks: Blob[], space: string, meetingId: string) => {
+    const blob = new Blob(chunks, { type: chunks[0]?.type || 'audio/webm' });
+    if (!blob.size) return;
+    let storedInBrowser = false;
+    try {
+      // Pastikan record sesi sudah ada di IndexedDB sebelum blob audio ditempelkan.
+      await saveMeetingsToIndexedDB(space, meetingsRef.current);
+      storedInBrowser = await storeMeetingAudio(space, meetingId, blob);
+    } catch (error) {
+      console.error('Audio rekaman gagal disimpan:', error);
+    }
+    updateMeeting(meetingId, {
+      audio_file_name: 'rekaman.webm',
+      audio_mime_type: blob.type
+    });
+    setAudioVersion((version) => version + 1);
+    void refreshStorageEstimate();
+    const meeting = meetingsRef.current.find((item) => item.id === meetingId);
+    if (meeting) {
+      await exportSessionFiles({ ...meeting, audio_file_name: 'rekaman.webm', audio_mime_type: blob.type }, blob);
+    }
+    if (storedInBrowser) pushToast('Rekaman tersimpan di browser.', 'success');
+    else pushToast(t('storageFullToast'), 'warning');
+  };
+
+  const stopRecording = () => {
+    mediaRecorderRef.current?.stop();
+    mediaRecorderRef.current = null;
+    mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+    mediaStreamRef.current = null;
+    stopMeter();
+    if (recordingIntervalRef.current !== null) {
+      window.clearInterval(recordingIntervalRef.current);
+      recordingIntervalRef.current = null;
+    }
+    setIsRecording(false);
+  };
+
+  const startRecording = async () => {
+    if (!selectedMeeting || !auth) return;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setRecordingError('Browser ini tidak mendukung perekaman audio.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const space = getSessionNamespace(auth);
+      const meetingId = selectedMeeting.id;
+      const mimeType = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']
+        .find((candidate) => MediaRecorder.isTypeSupported(candidate));
+      const recorder = new MediaRecorder(stream, {
+        ...(mimeType ? { mimeType } : {}),
+        audioBitsPerSecond: AUDIO_BITRATE_BPS
+      });
+      audioChunksRef.current = [];
+      mediaStreamRef.current = stream;
+      mediaRecorderRef.current = recorder;
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) audioChunksRef.current.push(event.data);
+      };
+      recorder.onstop = () => {
+        const chunks = audioChunksRef.current;
+        audioChunksRef.current = [];
+        void finishRecording(chunks, space, meetingId);
+      };
+      recorder.start(1000);
+      setRecordingError('');
+      setRecordingSeconds(0);
+      setIsRecording(true);
+      startMeter(stream);
+      recordingIntervalRef.current = window.setInterval(
+        () => setRecordingSeconds((seconds) => seconds + 1),
+        1000
+      );
+    } catch (error) {
+      console.error('Perekaman gagal dimulai:', error);
+      setRecordingError(error instanceof Error ? error.message : 'Mikrofon tidak dapat diakses.');
+    }
+  };
+
+  const transcribeInlineAudio = async (
+    base64: string,
+    mimeType: string,
+    offsetSeconds = 0
+  ): Promise<TranscriptSegment[]> => {
+    const response = await callGeminiV1Beta(geminiApiKey, [
+      {
+        text: 'Transkripsikan rekaman rapat berikut dalam bahasa aslinya. Balas hanya JSON: '
+          + '{"segments":[{"timestamp":"00:00","text":"...","confidence":0.95}]}. '
+          + 'Pecah per kalimat/paragraf pembicara, timestamp format MM:SS.'
+      },
+      { inlineData: { mimeType, data: base64 } }
+    ]);
+    const parsed = parseJsonObject(response);
+    const parsedSegments = parsed.segments;
+    if (!Array.isArray(parsedSegments)) {
+      return typeof parsed.transcript === 'string' ? transcriptToSegments(parsed.transcript) : [];
+    }
+    return parsedSegments
+      .map((item) => {
+        if (!item || typeof item !== 'object') return null;
+        const segment = item as { timestamp?: unknown; text?: unknown; confidence?: unknown };
+        if (typeof segment.text !== 'string' || !segment.text.trim()) return null;
+        const rawTimestamp = typeof segment.timestamp === 'string' ? segment.timestamp : '00:00';
+        return createTranscriptSegment(
+          segment.text,
+          offsetSeconds > 0 ? shiftTimestamp(rawTimestamp, offsetSeconds) : rawTimestamp,
+          typeof segment.confidence === 'number' ? segment.confidence : 0.9
+        );
+      })
+      .filter((segment): segment is TranscriptSegment => segment !== null);
+  };
+
+  const transcribeAudioFile = async (file: File): Promise<TranscriptSegment[]> => {
+    if (!geminiApiKey) throw new Error('Kunci Gemini belum diatur untuk transkripsi audio.');
+    if (file.size <= LARGE_AUDIO_THRESHOLD && file.size <= MAX_GEMINI_INLINE_FILE_SIZE) {
+      return transcribeInlineAudio(await readFileAsBase64(file), getInlineMimeType(file));
+    }
+    // Rekaman besar dipecah menjadi potongan WAV mono 12 kHz agar tetap di bawah batas inline Gemini.
+    const context = new AudioContext({ sampleRate: AUDIO_SAMPLE_RATE });
+    try {
+      const buffer = await context.decodeAudioData(await file.arrayBuffer());
+      const samples = buffer.getChannelData(0);
+      const segments: TranscriptSegment[] = [];
+      for (let start = 0; start < buffer.duration; start += AUDIO_CHUNK_STEP_SECONDS) {
+        const chunkLength = Math.min(AUDIO_CHUNK_SECONDS, buffer.duration - start);
+        const sampleOffset = Math.floor(start * buffer.sampleRate);
+        const chunkSamples = Math.min(Math.ceil(chunkLength * buffer.sampleRate), samples.length - sampleOffset);
+        if (chunkSamples <= 0) break;
+        const chunkBuffer = context.createBuffer(1, chunkSamples, buffer.sampleRate);
+        chunkBuffer.copyToChannel(samples.slice(sampleOffset, sampleOffset + chunkSamples), 0);
+        const base64 = await readBlobAsBase64(
+          encodeMonoPcmWav(chunkBuffer),
+          `${file.name}-${Math.round(start)}.wav`
+        );
+        segments.push(...await transcribeInlineAudio(base64, 'audio/wav', start));
+        await wait(400);
+      }
+      return segments;
+    } catch (error) {
+      console.error('Audio besar gagal dipecah, mencoba mengirim langsung:', error);
+      if (file.size > MAX_GEMINI_INLINE_FILE_SIZE) throw new Error(GEMINI_FILE_SIZE_WARNING);
+      return transcribeInlineAudio(await readFileAsBase64(file), getInlineMimeType(file));
+    } finally {
+      void context.close();
+    }
+  };
+
+  const syncAudioTranscript = async () => {
+    if (!selectedMeeting || !auth) return;
+    setIsSyncingAudio(true);
+    try {
+      const blob = await getMeetingAudio(getSessionNamespace(auth), selectedMeeting.id);
+      if (!blob) throw new Error('Belum ada audio tersimpan untuk sesi ini.');
+      const file = new File([blob], `rekaman-${selectedMeeting.id}.webm`, { type: blob.type || 'audio/webm' });
+      const nextSegments = await transcribeAudioFile(file);
+      if (!nextSegments.length) throw new Error('Transkripsi tidak menghasilkan teks.');
+      persistTranscript(nextSegments);
+      pushToast(t('syncComplete'), 'success');
+    } catch (error) {
+      console.error('Sinkronisasi audio gagal:', error);
+      pushToast(error instanceof Error ? error.message : 'Sinkronisasi audio gagal.', 'error');
+    } finally {
+      setIsSyncingAudio(false);
+    }
+  };
+
+  const correctTranscriptWithAI = async () => {
+    if (!geminiApiKey || !segments.length || !selectedMeetingId) return;
+    setIsCorrecting(true);
+    try {
+      const response = await callGeminiV1Beta(geminiApiKey, [{
+        text: 'Perbaiki transkrip rapat berikut tanpa mengubah makna. Pertahankan format "[MM:SS] teks". '
+          + 'Untuk bagian yang masih tidak jelas, tulis [[AMBIG: teks asli | saran]]. Kembalikan transkrip saja.\n\n'
+          + segmentsToTranscript(segments)
+      }]);
+      const nextSegments = transcriptCorrectionToSegments(response);
+      if (!nextSegments.length) throw new Error('Koreksi tidak menghasilkan teks.');
+      persistTranscript(nextSegments);
+      pushToast(t('syncComplete'), 'success');
+    } catch (error) {
+      console.error('Kalibrasi transkrip gagal:', error);
+      pushToast(error instanceof Error ? error.message : 'Kalibrasi transkrip gagal.', 'error');
+    } finally {
+      setIsCorrecting(false);
+    }
+  };
+
+  const generateNotes = async () => {
+    if (!selectedMeetingId) return;
+    const transcript = segments.length ? segmentsToTranscript(segments) : transcriptDraft;
+    if (!transcript.trim()) {
+      pushToast(t('emptyTranscript'), 'warning');
+      return;
+    }
+    if (!geminiApiKey) {
+      pushToast('Kunci Gemini belum diatur.', 'warning');
+      return;
+    }
+    setIsGeneratingNotes(true);
+    try {
+      const styleInstruction = summaryStyle === 'detailed'
+        ? 'Risalah detail dengan konteks lengkap per topik.'
+        : summaryStyle === 'tasks'
+          ? 'Fokus pada tugas, penanggung jawab, dan tenggat.'
+          : 'Ringkasan eksekutif padat dan berorientasi keputusan.';
+      const response = await callGeminiV1Beta(geminiApiKey, [{
+        text: `Anda notulis rapat profesional. Gaya: ${styleInstruction} `
+          + 'Balas hanya JSON: {"executive_summary":"...","key_points":["..."],'
+          + '"action_items":[{"task":"...","done":false}]}. Gunakan bahasa yang sama dengan transkrip.\n\n'
+          + transcript
+      }]);
+      const notes = normalizeGeneratedNotes(parseJsonObject(response));
+      updateMeeting(selectedMeetingId, {
+        executive_summary: notes.executive_summary,
+        key_points: notes.key_points,
+        action_items: notes.action_items,
+        status: 'completed'
+      });
+      pushToast(t('summarize'), 'success');
+    } catch (error) {
+      console.error('Sintesis notula gagal:', error);
+      pushToast(error instanceof Error ? error.message : 'Sintesis notula gagal.', 'error');
+    } finally {
+      setIsGeneratingNotes(false);
+    }
+  };
+
+  const addCaptureFiles = async (incoming: FileList | File[]) => {
+    const next: CaptureFile[] = [];
+    for (const file of Array.from(incoming)) {
+      const kind = getFileKind(file);
+      if (!kind) {
+        pushToast(`${file.name}: format tidak didukung.`, 'error');
+        continue;
+      }
+      let statusMessage: string | undefined;
+      if (kind === 'audio') {
+        try {
+          statusMessage = formatAudioTimestamp(await getAudioDuration(file));
+        } catch (error) {
+          console.error('Durasi audio tidak terbaca:', file.name, error);
+        }
+      }
+      next.push({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        previewUrl: kind === 'audio' || kind === 'image' ? URL.createObjectURL(file) : null,
+        status: 'queued',
+        progress: 0,
+        ...(statusMessage ? { statusMessage } : {})
+      });
+    }
+    if (next.length) setCaptureFiles((previous) => [...previous, ...next]);
+  };
+
+  const removeCaptureFile = (fileId: string) => {
+    setCaptureFiles((previous) => previous.filter((item) => {
+      if (item.id !== fileId) return true;
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+      return false;
+    }));
+  };
+
+  const processCaptureFiles = async () => {
+    if (!selectedMeetingId) return;
+    setIsIngesting(true);
+    const queued = captureFiles.filter((item) => item.status === 'queued' || item.status === 'error');
+    for (const item of queued) {
+      const update = (patch: Partial<CaptureFile>) => {
+        setCaptureFiles((previous) => previous.map((entry) =>
+          entry.id === item.id ? { ...entry, ...patch } : entry));
+      };
+      update({ status: 'processing', progress: 35 });
+      try {
+        const kind = getFileKind(item.file);
+        if (kind === 'audio') {
+          const nextSegments = await transcribeAudioFile(item.file);
+          if (!nextSegments.length) throw new Error('Tidak ada teks yang terdeteksi.');
+          const current = meetingsRef.current.find((meeting) => meeting.id === selectedMeetingId);
+          const merged = [...transcriptToSegments(current?.transcript ?? ''), ...nextSegments];
+          persistTranscript(merged);
+          update({ status: 'done', progress: 100, statusMessage: `${nextSegments.length} segmen` });
+        } else if (kind === 'text') {
+          const text = await readFileAsText(item.file);
+          const nextSegments = transcriptToSegments(text);
+          const current = meetingsRef.current.find((meeting) => meeting.id === selectedMeetingId);
+          persistTranscript([...transcriptToSegments(current?.transcript ?? ''), ...nextSegments]);
+          update({ status: 'done', progress: 100, statusMessage: `${text.length} karakter` });
+        } else if (kind === 'pdf') {
+          const text = await extractPdfText(item.file);
+          const current = meetingsRef.current.find((meeting) => meeting.id === selectedMeetingId);
+          persistTranscript([
+            ...transcriptToSegments(current?.transcript ?? ''),
+            ...transcriptToSegments(text)
+          ]);
+          update({ status: 'done', progress: 100, statusMessage: 'PDF terbaca' });
+        } else if (kind === 'office') {
+          const text = await extractOfficeText(item.file);
+          const current = meetingsRef.current.find((meeting) => meeting.id === selectedMeetingId);
+          persistTranscript([
+            ...transcriptToSegments(current?.transcript ?? ''),
+            ...transcriptToSegments(text)
+          ]);
+          update({ status: 'done', progress: 100, statusMessage: 'Dokumen terbaca' });
+        } else if (kind === 'image') {
+          if (!geminiApiKey) throw new Error('Kunci AI diperlukan untuk membaca materi gambar.');
+          const compressed = await compressImageFile(item.file);
+          const base64 = await readFileAsBase64(compressed);
+          const text = await callGeminiV1Beta(geminiApiKey, [
+            { text: 'Ekstrak seluruh teks dan poin penting dari gambar materi rapat ini. Kembalikan teks biasa.' },
+            { inlineData: { mimeType: 'image/jpeg', data: base64 } }
+          ]);
+          const current = meetingsRef.current.find((meeting) => meeting.id === selectedMeetingId);
+          persistTranscript([
+            ...transcriptToSegments(current?.transcript ?? ''),
+            ...transcriptToSegments(text)
+          ]);
+          update({ status: 'done', progress: 100, statusMessage: 'Gambar terbaca' });
+        } else {
+          update({ status: 'error', progress: 100, error: 'Format file tidak dikenali.' });
+        }
+      } catch (error) {
+        console.error('Ingest file gagal:', item.file.name, error);
+        update({
+          status: 'error',
+          progress: 100,
+          error: error instanceof Error ? error.message : 'File gagal diproses.'
+        });
+      }
+    }
+    setIsIngesting(false);
+    pushToast(t('processFiles'), 'success');
+  };
+
+  const handlePickOutputFolder = async () => {
+    const picker = (window as unknown as WindowWithFileSystemAccess).showDirectoryPicker;
+    if (!picker) {
+      pushToast(t('btnPickFolderNotSupported'), 'warning');
+      return;
+    }
+    try {
+      const handle = await picker({ mode: 'readwrite' });
+      setOutputFolderHandle(handle);
+      pushToast(`${t('folderSelected')} ${handle.name}`, 'success');
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return;
+      console.error('Pemilihan folder output gagal:', error);
+      pushToast('Folder output tidak dapat dipilih.', 'error');
+    }
+  };
+
+  const getSessionsWithAudio = () => meetings.filter((meeting) => (audioBlobSizes[meeting.id] ?? 0) > 0);
+
+  const handleDownloadAudio = async (meeting: Meeting) => {
+    if (!auth) return;
+    try {
+      const blob = await getMeetingAudio(getSessionNamespace(auth), meeting.id);
+      if (!blob) throw new Error(t('storageNoAudio'));
+      await exportSessionFiles(meeting, blob);
+    } catch (error) {
+      console.error('Unduhan audio gagal:', error);
+      pushToast(t('downloadError'), 'error');
+    }
+  };
+
+  const handleDeleteAudioSession = async (meeting: Meeting) => {
+    if (!auth) return;
+    if (!window.confirm(t('confirmDeleteAudio').replace('{title}', meeting.title))) return;
+    try {
+      await deleteStoredAudio(getSessionNamespace(auth), meeting.id);
+      updateMeeting(meeting.id, { audio_file_name: undefined, audio_mime_type: undefined });
+      setAudioVersion((version) => version + 1);
+      void refreshStorageEstimate();
+      pushToast(t('audioDeleted'), 'success');
+    } catch (error) {
+      console.error('Penghapusan audio gagal:', error);
+      pushToast(t('deleteError'), 'error');
+    }
+  };
+
+  const handleClearCompletedAudio = async () => {
+    if (!auth) return;
+    try {
+      const cleared = await clearCompletedAudioBlobs(getSessionNamespace(auth));
+      setAudioVersion((version) => version + 1);
+      void refreshStorageEstimate();
+      pushToast(cleared > 0 ? `${cleared} audio lama dibersihkan.` : t('storageNoAudio'), 'info');
+    } catch (error) {
+      console.error('Pembersihan audio lama gagal:', error);
+      pushToast('Audio lama gagal dibersihkan.', 'error');
+    }
+  };
+
+  const backupMeetings = async () => {
+    if (!auth) return;
+    try {
+      const payload = {
+        format: BACKUP_FORMAT,
+        version: 1,
+        exported_at: new Date().toISOString(),
+        meetings: await Promise.all(meetings.map(async (meeting) => {
+          const blob = await getMeetingAudio(getSessionNamespace(auth), meeting.id).catch(() => null);
+          return {
+            ...meeting,
+            ...(blob ? { audio_data: await blobToDataUrl(blob) } : {})
+          };
+        }))
+      };
+      downloadBlobFile(JSON.stringify(payload, null, 2), `ABBA_Backup_${fileStamp()}.json`);
+      const now = Date.now();
+      localStorage.setItem(LAST_BACKUP_STORAGE, String(now));
+      setLastBackupAt(now);
+      pushToast(t('backup'), 'success');
+    } catch (error) {
+      console.error('Backup gagal:', error);
+      pushToast('Backup gagal dibuat.', 'error');
+    }
+  };
+
+  const restoreFromBackup = async (file: File) => {
+    if (!auth) return;
+    try {
+      const parsed: unknown = JSON.parse(await readFileAsText(file));
+      if (!parsed || typeof parsed !== 'object' || !('meetings' in parsed)) {
+        throw new Error('Berkas backup tidak valid.');
+      }
+      const rawMeetings = (parsed as { meetings?: unknown }).meetings;
+      if (!Array.isArray(rawMeetings)) throw new Error('Berkas backup tidak berisi daftar rapat.');
+      const restored = rawMeetings.filter(isBackupMeeting);
+      if (!restored.length) throw new Error('Tidak ada sesi yang dapat dipulihkan.');
+      const importedAudio = new Map<string, Blob>();
+      for (const item of restored) {
+        if (item.audio_data) importedAudio.set(item.id, dataUrlToBlob(item.audio_data));
+      }
+      const cleanMeetings = restored.map((item) => {
+        const { audio_data: _audioData, ...meeting } = item;
+        void _audioData;
+        return normalizeStoredMeeting(meeting) ?? meeting;
+      });
+      const merged = new Map(meetings.map((meeting) => [meeting.id, meeting]));
+      cleanMeetings.forEach((meeting) => merged.set(meeting.id, meeting));
+      const next = [...merged.values()].sort(
+        (left, right) => Date.parse(right.meeting_date) - Date.parse(left.meeting_date)
+      );
+      setMeetings(next);
+      await saveMeetingsToIndexedDB(getSessionNamespace(auth), next, importedAudio);
+      setAudioVersion((version) => version + 1);
+      pushToast(t('restore'), 'success');
+    } catch (error) {
+      console.error('Restore gagal:', error);
+      pushToast(error instanceof Error ? error.message : 'Restore gagal.', 'error');
+    }
+  };
+
+  const buildCustomShareText = () => {
+    if (!selectedMeeting) return '';
+    const lines: string[] = [`*${selectedMeeting.title.toUpperCase()}*`];
+    if (selectedMeeting.description) lines.push(`_${selectedMeeting.description}_`);
+    const dateLabel = new Date(selectedMeeting.meeting_date).toLocaleDateString(
+      language === 'id' ? 'id-ID' : 'en-US',
+      { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }
+    );
+    lines.push(`_${dateLabel}_`, '');
+    if (shareConfig.summary && executiveSummary) {
+      lines.push(`*${t('executiveSummary').toUpperCase()}*`, executiveSummary, '');
+    }
+    if (shareConfig.points && keyPoints.length) {
+      lines.push(`*${t('keyPoints').toUpperCase()}*`, ...keyPoints.map((point) => `• ${point}`), '');
+    }
+    if (shareConfig.actions && actionItems.length) {
+      lines.push(`*${t('actionItems').toUpperCase()}*`, ...actionItems.map((item) => `${item.done ? '☑' : '☐'} ${item.task}`), '');
+    }
+    if (shareConfig.transcript) {
+      lines.push(`*${t('transcriptFull').toUpperCase()}*`, segmentsToTranscript(segments), '');
+    }
+    lines.push(`— ${t('createdWith')}`);
+    return lines.join('\n').trim();
+  };
+
+  const copyCustomNotes = async () => {
+    try {
+      await navigator.clipboard.writeText(buildCustomShareText());
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch (error) {
+      console.error('Notula gagal disalin:', error);
+      pushToast('Notula gagal disalin.', 'error');
+    }
+  };
+
+  const sendCustomToWhatsApp = () => {
+    window.open(`https://wa.me/?text=${encodeURIComponent(buildCustomShareText())}`, '_blank', 'noopener');
+  };
+
+  const downloadCustomTextFile = () => {
+    if (!selectedMeeting) return;
+    downloadBlobFile(buildCustomShareText(), `Notula_${sanitizeFileName(selectedMeeting.title)}.txt`);
+  };
+
+  const printMeetingNotes = () => {
+    window.print();
+  };
+
   if (!authReady) {
     return <main className="auth-screen"><p>Memuat gerbang akses...</p></main>;
   }
@@ -1589,42 +2784,391 @@ export default function App() {
           />
           {loginMessage && <p className="auth-message" role="alert">{loginMessage}</p>}
           {locked && <p className="auth-message" role="status">Terlalu banyak percobaan. Coba lagi dalam {lockSeconds} detik.</p>}
+          <button type="submit" className="btn-modal-save" disabled={locked}>Masuk</button>
+        </form>
+      </main>
+    );
+  }
+
+  return (
+    <div className="modern-root">
+      <div className="glow-mesh" aria-hidden="true" />
+
+      <nav className="capsule-nav no-print">
+        <div className="brand-group">
+          <div className="brand-icon"><img src="/logo-abba.png" alt="" /></div>
+          <div>
+            <div className="brand-title">ABBA Smart Meeting</div>
+            <div className="brand-sub">{t('appSubtitle')}</div>
+          </div>
+        </div>
+        <div className="nav-actions">
+          <span className={`network-status ${isOnline ? '' : 'is-offline'}`}>
+            <i /> {isOnline ? t('networkOnline') : t('networkOffline')}
+          </span>
           <button
-    type="button"
-    className="no-print"
-    onClick={() => {
-      if (!selectedMeeting) return;
-      const title = selectedMeeting.title || 'NOTULA RAPAT';
-      const dateStr = selectedMeeting.date || '';
-      const sum = selectedMeeting.executiveSummary || '-';
-      const pts = (selectedMeeting.keyPoints || []).map((p) => `• ${p}`).join('\n');
-      const acts = (selectedMeeting.actionItems || []).map((a) => `${a.done ? '☑' : '☐'} ${a.task}`).join('\n');
-      const waText = `*${title.toUpperCase()}*\n_${dateStr}_\n\n*RINGKASAN EKSEKUTIF*\n${sum}\n\n*POIN PEMBAHASAN*\n${pts || '-'}\n\n*TINDAK LANJUT*\n${acts || '-'}`;
-      navigator.clipboard.writeText(waText);
-      setCopiedWa(true);
-      setTimeout(() => setCopiedWa(false), 2000);
-    }}
-    style={{
-      padding: '5px 10px',
-      borderRadius: '6px',
-      fontSize: '11px',
-      fontWeight: 700,
-      background: 'rgba(16, 185, 129, 0.16)',
-      border: '1px solid rgba(16, 185, 129, 0.4)',
-      color: '#6ee7b7',
-      cursor: 'pointer'
-    }}
-  >
-    {copiedWa ? '✓ Tersalin WA' : '📲 Salin WA'}
-  </button>
-  <button onClick={printMeetingNotes} className="action-pill pill-secondary" style={{ padding: '6px 12px', fontSize: '0.775rem' }}>
-                          <Printer size={12} /> {t('printPdf')}
-                        </button>
-                        <button onClick={() => setShowShareModal(true)} className="action-pill pill-secondary" style={{ padding: '6px 12px', fontSize: '0.775rem' }}>
-                          <Share2 size={12} /> {t('share')}
+            type="button"
+            className="action-pill pill-secondary"
+            onClick={() => {
+              setShowSettingsModal(true);
+              void refreshStorageEstimate();
+            }}
+          >
+            <SettingsIcon size={14} /> {t('settings')}
+          </button>
+          <button type="button" className="action-pill pill-secondary" onClick={() => logout()}>
+            {t('logout')}
+          </button>
+        </div>
+      </nav>
+
+      <div className="content-container">
+        {selectedMeeting ? (
+          <div className="detail-view">
+            <div className="detail-topbar">
+              <button type="button" className="back-capsule" onClick={() => setSelectedMeetingId(null)}>
+                <ArrowLeft size={14} /> {t('back')}
+              </button>
+            </div>
+
+            <div className="hero-session">
+              <div className="hero-text">
+                <div className="hero-capsules">
+                  <span className={`status-capsule ${selectedMeeting.status === 'completed' ? 'capsule-success' : 'capsule-draft'}`}>
+                    {selectedMeeting.status === 'completed' ? t('completed') : t('draft')}
+                  </span>
+                  <span className="date-capsule">
+                    <Calendar size={12} />
+                    {new Date(selectedMeeting.meeting_date).toLocaleDateString(language === 'id' ? 'id-ID' : 'en-US', { day: 'numeric', month: 'short', year: 'numeric' })}
+                  </span>
+                </div>
+                <h2>{selectedMeeting.title}</h2>
+                <p>{selectedMeeting.description || t('meetingArchive')}</p>
+              </div>
+            </div>
+
+            <div className="grid-workspace">
+              <div className="workspace-column">
+                <div className="recorder-box">
+                  <div className="recorder-header">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <span className={`live-dot ${isRecording ? 'is-active' : ''}`} />
+                      <h4>{t('recorder')}</h4>
+                    </div>
+                    <div className="timer-row">
+                      <div className={`timer-display ${isRecording ? 'pulse-timer' : ''}`}>
+                        {formatAudioTimestamp(recordingSeconds)}
+                      </div>
+                      <div className="frequency-bars">
+                        <i /><i /><i /><i /><i />
+                      </div>
+                    </div>
+                  </div>
+                  <div className="recorder-controls">
+                    {isRecording ? (
+                      <button type="button" className="btn-rec-start" onClick={stopRecording}>
+                        <Square size={15} /> {t('stopRecording')}
+                      </button>
+                    ) : (
+                      <button type="button" className="btn-rec-start" onClick={() => void startRecording()}>
+                        <Mic size={15} /> {t('startRecording')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="sync-audio-button"
+                      disabled={!audioUrl || isSyncingAudio}
+                      onClick={() => void syncAudioTranscript()}
+                    >
+                      <Volume2 size={14} /> {isSyncingAudio ? t('syncingAudio') : t('syncAudio')}
+                    </button>
+                  </div>
+                  {audioUrl && (
+                    <div className="audio-player-wrap">
+                      <audio className="custom-audio" controls src={audioUrl} />
+                      <button
+                        type="button"
+                        className="audio-download-button"
+                        onClick={() => void handleDownloadAudio(selectedMeeting)}
+                      >
+                        <Download size={13} /> Ekspor .webm + .abba.json
+                      </button>
+                    </div>
+                  )}
+                  {recordingError && <p className="capture-file-error" role="alert">{recordingError}</p>}
+                </div>
+
+                <div className="upload-material-box">
+                  <div className="upload-material-header">
+                    <Upload size={15} />
+                    <div>
+                      <h4>{t('uploadPanelTitle')}</h4>
+                      <p>{t('dropFiles')} · auto-save aktif</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="upload-material-toggle"
+                      onClick={() => setIsUploadOpen((open) => !open)}
+                      aria-expanded={isUploadOpen}
+                    >
+                      {isUploadOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                    </button>
+                  </div>
+                  <div className={`upload-material-content ${isUploadOpen ? 'is-open' : ''}`}>
+                    <div className="upload-material-content-inner">
+                      <div
+                        className={`capture-dropzone ${isDragging ? 'capture-dropzone-active' : ''}`}
+                        onDragOver={(event) => {
+                          event.preventDefault();
+                          setIsDragging(true);
+                        }}
+                        onDragLeave={() => setIsDragging(false)}
+                        onDrop={(event) => {
+                          event.preventDefault();
+                          setIsDragging(false);
+                          void addCaptureFiles(event.dataTransfer.files);
+                        }}
+                      >
+                        <FileAudio size={22} />
+                        <strong>{t('dropFiles')}</strong>
+                        <span>{t('chooseFiles')}</span>
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          multiple
+                          accept={ACCEPTED_INGEST_EXTENSIONS.join(',')}
+                          onChange={(event) => {
+                            if (event.target.files) void addCaptureFiles(event.target.files);
+                            event.target.value = '';
+                          }}
+                        />
+                        <button type="button" onClick={() => fileInputRef.current?.click()}>
+                          {t('chooseFiles')}
                         </button>
                       </div>
-                    )}
+
+                      {captureFiles.length > 0 && (
+                        <div className="capture-queue">
+                          <div className="capture-queue-header">
+                            <span>{t('fileQueue')}</span>
+                            <span className="upload-queue-count">{captureFiles.length}</span>
+                          </div>
+                          {captureFiles.map((item) => (
+                            <div key={item.id} className="capture-file-card">
+                              <div className="capture-file-preview">
+                                {item.previewUrl && getFileKind(item.file) === 'audio' && <audio controls src={item.previewUrl} />}
+                                {!item.previewUrl && <FileText size={18} />}
+                              </div>
+                              <div className="capture-file-info">
+                                <strong>{item.file.name}</strong>
+                                <span>{formatFileSize(item.file.size)}</span>
+                                <progress value={item.progress} max={100} />
+                                {item.statusMessage && <span>{item.statusMessage}</span>}
+                                {item.error && <span className="capture-file-error">{item.error}</span>}
+                              </div>
+                              <div>
+                                <span className={`capture-file-status capture-status-${item.status}`}>
+                                  {item.status === 'queued' ? t('waiting')
+                                    : item.status === 'processing' ? t('processing')
+                                      : item.status === 'done' ? '✓' : '!'}
+                                </span>
+                                <button type="button" onClick={() => removeCaptureFile(item.id)} aria-label={t('deleteMeeting')}>
+                                  <X size={13} />
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                          <button
+                            type="button"
+                            className="action-pill pill-primary"
+                            disabled={isIngesting || !captureFiles.some((item) => item.status === 'queued' || item.status === 'error')}
+                            onClick={() => void processCaptureFiles()}
+                          >
+                            <Upload size={13} /> {isIngesting ? t('processing') : t('processFiles')}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="transcript-box">
+                  <div className="transcript-header">
+                    <div className="transcript-heading">
+                      <span className="transcript-label"><FileText size={15} /> {t('transcript')}</span>
+                      <span className={`transcript-verification ${ambiguousSegments.length ? 'has-ambiguity' : segments.length ? '' : 'is-pending'}`}>
+                        {segments.length ? t('verifyTranscript') : t('pendingTranscript')}
+                      </span>
+                    </div>
+                    <div className="transcript-actions">
+                      <div className="transcript-mode-toggle">
+                        <button
+                          type="button"
+                          className={transcriptMode === 'review' ? 'active' : ''}
+                          onClick={() => setTranscriptMode('review')}
+                        >
+                          {t('reviewMode')}
+                        </button>
+                        <button
+                          type="button"
+                          className={transcriptMode === 'edit' ? 'active' : ''}
+                          onClick={() => setTranscriptMode('edit')}
+                        >
+                          {t('editMode')}
+                        </button>
+                      </div>
+                      {ambiguousSegments.length > 0 && (
+                        <div className="transcript-ambiguity-wrap">
+                          <button
+                            type="button"
+                            className="transcript-ambiguity-trigger"
+                            onClick={() => setShowAmbiguities((open) => !open)}
+                            aria-expanded={showAmbiguities}
+                          >
+                            {t('ambiguousParts')} ({ambiguousSegments.length})
+                            {showAmbiguities ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                          </button>
+                          {showAmbiguities && (
+                            <div className="transcript-ambiguity-menu">
+                              <strong>{t('ambiguousList')}</strong>
+                              {ambiguousSegments.map((segment, index) => (
+                                <button
+                                  type="button"
+                                  key={segment.id}
+                                  className="ambiguity-item-text"
+                                  onClick={() => {
+                                    setCorrectionSegmentId(segment.id);
+                                    setCorrectionDraft(segment.text);
+                                    setShowAmbiguities(false);
+                                  }}
+                                >
+                                  <span className="ambiguity-item-index">{index + 1}</span> {segment.text}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-correct-transcript"
+                        disabled={isCorrecting || !segments.length || !geminiApiKey}
+                        onClick={() => void correctTranscriptWithAI()}
+                      >
+                        <Sparkles size={13} /> {isCorrecting ? t('correcting') : t('correctText')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-sparkle"
+                        onClick={() => reviewListRef.current?.scrollTo({ top: reviewListRef.current.scrollHeight })}
+                        title={t('latestTranscript')}
+                      >
+                        <ArrowDown size={13} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {isRecording && (
+                    <div className="transcript-live-dock">
+                      <span className="transcript-live-dock-label">{t('activeSpeech')}</span>
+                      <p className={`transcript-live-text ${recordingSeconds > 0 ? 'has-live-speech' : ''}`}>
+                        {recordingSeconds > 0 ? `${t('syncingAudio')} · ${formatAudioTimestamp(recordingSeconds)}` : t('waitingSpeech')}
+                      </p>
+                    </div>
+                  )}
+
+                  {transcriptMode === 'review' ? (
+                    <div className="transcript-review-list" ref={reviewListRef}>
+                      {segments.length === 0 ? (
+                        <div className="transcript-empty-state">{t('emptyTranscript')}</div>
+                      ) : segments.map((segment) => (
+                        <div key={segment.id} className={`transcript-segment ${segment.isAmbiguous ? 'transcript-segment-ambiguous' : ''}`}>
+                          <span className="transcript-segment-time">{segment.timestamp}</span>
+                          <span className="transcript-segment-text">{segment.text}</span>
+                          {segment.isAmbiguous && (
+                            <span className="transcript-confidence">{Math.round(segment.confidence * 100)}%</span>
+                          )}
+                          <button
+                            type="button"
+                            className="transcript-save-correction"
+                            onClick={() => {
+                              setCorrectionSegmentId(segment.id);
+                              setCorrectionDraft(segment.text);
+                            }}
+                          >
+                            {t('correctionLabel')}
+                          </button>
+                        </div>
+                      ))}
+
+                      {correctionSegmentId && (
+                        <div className="transcript-correction-panel">
+                          <label htmlFor="segment-correction">{t('correctionLabel')}</label>
+                          <input
+                            id="segment-correction"
+                            value={correctionDraft}
+                            onChange={(event) => setCorrectionDraft(event.target.value)}
+                          />
+                          <div className="transcript-correction-actions">
+                            <button type="button" className="transcript-save-correction" onClick={saveCorrection}>
+                              {t('saveCorrection')}
+                            </button>
+                            <button type="button" className="transcript-mark-valid" onClick={markSegmentValid}>
+                              {t('markValid')}
+                            </button>
+                            <button type="button" onClick={() => setCorrectionSegmentId(null)}>{t('cancel')}</button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="transcript-edit-wrap">
+                      <textarea
+                        className="modern-textarea"
+                        rows={12}
+                        value={transcriptDraft}
+                        placeholder={t('editTranscriptPlaceholder')}
+                        onChange={(event) => setTranscriptDraft(event.target.value)}
+                        onBlur={() => persistTranscript(transcriptToSegments(transcriptDraft))}
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="workspace-column">
+                <div className="notula-box">
+                  <div className="notula-header">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <FileText size={16} color="#38bdf8" />
+                      <h3>{t('notes')}</h3>
+                    </div>
+                    <div className="action-capsule-group">
+                      <select
+                        className="summary-style-select"
+                        value={summaryStyle}
+                        onChange={(event) => setSummaryStyle(event.target.value as SummaryStyle)}
+                        aria-label={t('summaryStyle')}
+                      >
+                        <option value="executive">{t('executiveStyle')}</option>
+                        <option value="detailed">{t('detailedStyle')}</option>
+                        <option value="tasks">{t('tasksStyle')}</option>
+                      </select>
+                      <button
+                        type="button"
+                        className="btn-sparkle"
+                        disabled={isGeneratingNotes}
+                        onClick={() => void generateNotes()}
+                      >
+                        <Sparkles size={13} /> {isGeneratingNotes ? t('analyzing') : t('summarize')}
+                      </button>
+                      <button type="button" onClick={printMeetingNotes} className="action-pill pill-secondary" style={{ padding: '6px 12px', fontSize: '0.775rem' }}>
+                        <Printer size={12} /> {t('printPdf')}
+                      </button>
+                      <button type="button" onClick={() => setShowShareModal(true)} className="action-pill pill-secondary" style={{ padding: '6px 12px', fontSize: '0.775rem' }}>
+                        <Share2 size={12} /> {t('share')}
+                      </button>
+                    </div>
                   </div>
 
                   {executiveSummary ? (
@@ -1633,9 +3177,7 @@ export default function App() {
                         <div className="section-tag">
                           <Tag size={12} /> {t('executiveSummary').toUpperCase()}
                         </div>
-                        <div className="summary-bubble">
-                          {executiveSummary}
-                        </div>
+                        <div className="summary-bubble">{executiveSummary}</div>
                       </div>
 
                       {keyPoints.length > 0 && (
@@ -1644,10 +3186,10 @@ export default function App() {
                             <Tag size={12} /> {t('keyPoints').toUpperCase()}
                           </div>
                           <div className="points-list">
-                            {keyPoints.map((pt, i) => (
-                              <div key={i} className="point-item">
-                                <div className="point-bullet"></div>
-                                <span>{pt}</span>
+                            {keyPoints.map((point, index) => (
+                              <div key={index} className="point-item">
+                                <span className="point-bullet" aria-hidden="true" />
+                                <span>{point}</span>
                               </div>
                             ))}
                           </div>
@@ -1660,19 +3202,17 @@ export default function App() {
                             <Tag size={12} /> {t('actionItems').toUpperCase()}
                           </div>
                           <div className="task-capsule-list">
-                            {actionItems.map((item, idx) => (
+                            {actionItems.map((item, index) => (
                               <button
                                 type="button"
-                                key={idx}
-                                onClick={() => toggleTaskDone(idx)}
+                                key={index}
+                                onClick={() => toggleTaskDone(index)}
                                 aria-pressed={item.done}
                                 className={`task-capsule ${item.done ? 'task-done' : ''}`}
                               >
-                                {item.done ? (
-                                  <CheckCircle2 size={18} color="#10b981" />
-                                ) : (
-                                  <Circle size={18} color="#64748b" />
-                                )}
+                                {item.done
+                                  ? <CheckCircle2 size={18} color="#10b981" />
+                                  : <Circle size={18} color="#64748b" />}
                                 <span>{item.task}</span>
                               </button>
                             ))}
@@ -1693,7 +3233,6 @@ export default function App() {
             </div>
           </div>
         ) : (
-          /* Dashboard Home */
           <div className="dashboard-view">
             <div className="dash-hero">
               <div>
@@ -1708,7 +3247,7 @@ export default function App() {
                     type="text"
                     placeholder={t('searchMeeting')}
                     value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
+                    onChange={(event) => setSearchQuery(event.target.value)}
                   />
                 </div>
                 <button type="button" onClick={openCreateMeetingModal} className="btn-add-session">
@@ -1717,30 +3256,33 @@ export default function App() {
               </div>
             </div>
 
-            {loading ? (
+            {!meetingsLoaded ? (
               <div className="loading-state">{t('loadingMeetings')}</div>
             ) : filteredMeetings.length === 0 ? (
               <div className="glass-card empty-dashboard">
                 <Calendar size={44} color="#475569" />
                 <p>{t('noMeetings')}</p>
+                <button type="button" className="btn-empty-add" onClick={openCreateMeetingModal}>
+                  <Plus size={14} /> {t('newMeeting')}
+                </button>
               </div>
             ) : (
               <div className="capsule-grid">
-                {filteredMeetings.map((m) => (
-                  <article key={m.id} className="meeting-grid-card" onClick={() => openMeetingDetail(m)}>
+                {filteredMeetings.map((meeting) => (
+                  <article key={meeting.id} className="meeting-grid-card" onClick={() => openMeetingDetail(meeting)}>
                     <div className="meeting-card-top">
-                      <span className={`pill-badge-sm ${m.status === 'completed' ? 'badge-done' : 'badge-pending'}`}>
-                        {m.status === 'completed' ? t('completed') : t('draft')}
+                      <span className={`pill-badge-sm ${meeting.status === 'completed' ? 'badge-done' : 'badge-pending'}`}>
+                        {meeting.status === 'completed' ? t('completed') : t('draft')}
                       </span>
-                      <h3 title={m.title}>{m.title}</h3>
+                      <h3 title={meeting.title}>{meeting.title}</h3>
                       <button
                         type="button"
                         onClick={(event) => {
                           event.stopPropagation();
-                          deleteMeeting(m.id);
+                          deleteMeeting(meeting.id);
                         }}
                         title={t('deleteMeeting')}
-                        aria-label={`${t('deleteMeeting')}: ${m.title}`}
+                        aria-label={`${t('deleteMeeting')}: ${meeting.title}`}
                         className="card-delete-btn"
                       >
                         <Trash2 size={15} />
@@ -1749,14 +3291,14 @@ export default function App() {
                     <div className="meeting-card-bottom">
                       <span className="card-date">
                         <Clock size={12} />
-                        {new Date(m.meeting_date).toLocaleDateString(language === 'id' ? 'id-ID' : 'en-US', { day: 'numeric', month: 'short', year: 'numeric' })}
+                        {new Date(meeting.meeting_date).toLocaleDateString(language === 'id' ? 'id-ID' : 'en-US', { day: 'numeric', month: 'short', year: 'numeric' })}
                       </span>
                       <button
                         type="button"
                         className="meeting-open-button"
                         onClick={(event) => {
                           event.stopPropagation();
-                          openMeetingDetail(m);
+                          openMeetingDetail(meeting);
                         }}
                       >
                         {t('openMeeting')} <span aria-hidden="true">↗</span>
@@ -1766,7 +3308,9 @@ export default function App() {
                 ))}
               </div>
             )}
-        </div>
+          </div>
+        )}
+      </div>
 
       {selectedMeeting && (
         <article className="print-document" aria-hidden="true">
@@ -1861,6 +3405,7 @@ export default function App() {
                     value={apiKeyDraft}
                     onChange={(event) => setApiKeyDraft(event.target.value)}
                   />
+                  <p className="settings-help">{t('keyHelp')}</p>
                   <div className="settings-inline-actions">
                     {geminiApiKey && (
                       <button type="button" className="btn-key-remove" onClick={removeGeminiApiKey}>{t('removeKey')}</button>
@@ -1877,6 +3422,17 @@ export default function App() {
                     <button type="button" className="settings-data-button" onClick={() => backupRestoreRef.current?.click()}>
                       <ArchiveRestore size={15} /> {t('restore')}
                     </button>
+                    <input
+                      ref={backupRestoreRef}
+                      type="file"
+                      accept="application/json"
+                      className="visually-hidden"
+                      onChange={(event) => {
+                        const file = event.target.files?.[0];
+                        if (file) void restoreFromBackup(file);
+                        event.target.value = '';
+                      }}
+                    />
                   </div>
                 </section>
               </div>
@@ -1972,6 +3528,7 @@ export default function App() {
                 </section>
               )}
             </div>
+
             <div className="settings-storage-footer">
               <span>
                 Storage: {storageUsageBytes === null
@@ -1981,7 +3538,7 @@ export default function App() {
               <button
                 type="button"
                 className="settings-clear-audio-button"
-                onClick={handleClearCompletedAudio}
+                onClick={() => void handleClearCompletedAudio()}
                 title={t('clearOldAudio')}
               >
                 <Trash2 size={14} /> {t('clearOldAudio')}
@@ -2009,24 +3566,22 @@ export default function App() {
                       : `${(storageUsageBytes / (1024 * 1024)).toFixed(2)} MB`}
                   </span>
                 </div>
-                {storageUsageBytes !== null && navigator.storage && typeof navigator.storage.estimate === 'function' ? (
+                {storageUsageBytes !== null && storageQuotaBytes ? (
                   <div className="storage-progress-bar">
                     <div
                       className="storage-progress-fill"
-                      style={{
-                        width: Math.min(100, (storageUsageBytes / ((navigator.storage as any).quota || 1) * 100)),
-                      }}
+                      style={{ width: `${Math.min(100, (storageUsageBytes / storageQuotaBytes) * 100)}%` }}
                     />
                   </div>
                 ) : null}
               </div>
 
               <div className="storage-folder-actions">
-                {typeof (window as unknown as WindowWithFileSystemAccess).showDirectoryPicker !== 'undefined' ? (
+                {(window as unknown as WindowWithFileSystemAccess).showDirectoryPicker ? (
                   <button
                     type="button"
                     className={`settings-data-button ${outputFolderHandle ? 'is-active' : ''}`}
-                    onClick={handlePickOutputFolder}
+                    onClick={() => void handlePickOutputFolder()}
                   >
                     <Download size={13} /> {outputFolderHandle ? 'Ubah Folder Output' : t('btnPickFolder')}
                   </button>
@@ -2041,8 +3596,9 @@ export default function App() {
                   </button>
                 )}
                 {outputFolderHandle && (
-                  <span className="storage-folder-name">{t('folderSelected')} {outputFolderName}</span>
+                  <span className="storage-folder-name">{t('folderSelected')} {outputFolderHandle.name}</span>
                 )}
+                {!outputFolderHandle && <span className="storage-folder-name">{t('folderDefault')}</span>}
               </div>
 
               <div className="storage-audio-list-wrap">
@@ -2051,35 +3607,32 @@ export default function App() {
                   <p className="storage-empty">{t('storageNoAudio')}</p>
                 ) : (
                   <div className="storage-audio-list">
-                    {getSessionsWithAudio().map((meeting) => {
-                      const blobSize = audioBlobSizes[meeting.id] ?? 0;
-                      return (
-                        <div key={meeting.id} className="storage-audio-row">
-                          <div className="storage-audio-info">
-                            <strong>{meeting.title}</strong>
-                            <span>{(blobSize / 1024 / 1024).toFixed(2)} MB</span>
-                          </div>
-                          <div className="storage-audio-actions">
-                            <button
-                              type="button"
-                              className="settings-data-button storage-btn-download"
-                              onClick={() => void handleDownloadAudio(meeting)}
-                              title={t('btnDownloadAudio')}
-                            >
-                              <Download size={13} /> {t('btnDownloadAudio')}
-                            </button>
-                            <button
-                              type="button"
-                              className="settings-data-button storage-btn-delete"
-                              onClick={() => void handleDeleteAudioSession(meeting)}
-                              title={t('btnDeleteAudio')}
-                            >
-                              <Trash2 size={13} /> {t('btnDeleteAudio')}
-                            </button>
-                          </div>
+                    {getSessionsWithAudio().map((meeting) => (
+                      <div key={meeting.id} className="storage-audio-row">
+                        <div className="storage-audio-info">
+                          <strong>{meeting.title}</strong>
+                          <span>{((audioBlobSizes[meeting.id] ?? 0) / 1024 / 1024).toFixed(2)} MB</span>
                         </div>
-                      );
-                    })}
+                        <div className="storage-audio-actions">
+                          <button
+                            type="button"
+                            className="settings-data-button storage-btn-download"
+                            onClick={() => void handleDownloadAudio(meeting)}
+                            title={t('btnDownloadAudio')}
+                          >
+                            <Download size={13} /> {t('btnDownloadAudio')}
+                          </button>
+                          <button
+                            type="button"
+                            className="settings-data-button storage-btn-delete"
+                            onClick={() => void handleDeleteAudioSession(meeting)}
+                            title={t('btnDeleteAudio')}
+                          >
+                            <Trash2 size={13} /> {t('btnDeleteAudio')}
+                          </button>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>
@@ -2105,16 +3658,15 @@ export default function App() {
         </div>
       )}
 
-      {/* MODAL BAGIKAN KUSTOM */}
       {showShareModal && (
         <div className="modal-backdrop-blur" onClick={() => setShowShareModal(false)}>
-          <div className="glass-modal share-modal-box" onClick={(e) => e.stopPropagation()}>
+          <div className="glass-modal share-modal-box" onClick={(event) => event.stopPropagation()}>
             <div className="modal-header" style={{ justifyContent: 'space-between' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Share2 size={18} color="#38bdf8" />
                 <h4>{t('share')} {t('notes')}</h4>
               </div>
-              <button onClick={() => setShowShareModal(false)} style={{ background: 'transparent', border: 'none', color: '#94a3b8', cursor: 'pointer' }}>
+              <button type="button" onClick={() => setShowShareModal(false)} style={{ background: 'transparent', border: 'none', color: '#94a3b8', cursor: 'pointer' }}>
                 <X size={18} />
               </button>
             </div>
@@ -2122,10 +3674,10 @@ export default function App() {
             <div style={{ margin: '0.85rem 0' }}>
               <span style={{ fontSize: '0.75rem', color: '#94a3b8', fontWeight: 600, display: 'block', marginBottom: 6 }}>{t('presets').toUpperCase()}:</span>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                <button type="button" onClick={() => setSharePreset('all')} className="preset-pill">{t('all')}</button>
-                <button type="button" onClick={() => setSharePreset('summary')} className="preset-pill">{t('summaryOnly')}</button>
-                <button type="button" onClick={() => setSharePreset('points')} className="preset-pill">{t('pointsOnly')}</button>
-                <button type="button" onClick={() => setSharePreset('actions')} className="preset-pill">{t('actionsOnly')}</button>
+                <button type="button" onClick={() => setSharePreset('all')} className={`preset-pill ${sharePreset === 'all' ? 'active' : ''}`}>{t('all')}</button>
+                <button type="button" onClick={() => setSharePreset('summary')} className={`preset-pill ${sharePreset === 'summary' ? 'active' : ''}`}>{t('summaryOnly')}</button>
+                <button type="button" onClick={() => setSharePreset('points')} className={`preset-pill ${sharePreset === 'points' ? 'active' : ''}`}>{t('pointsOnly')}</button>
+                <button type="button" onClick={() => setSharePreset('actions')} className={`preset-pill ${sharePreset === 'actions' ? 'active' : ''}`}>{t('actionsOnly')}</button>
               </div>
             </div>
 
@@ -2134,7 +3686,7 @@ export default function App() {
                 <input
                   type="checkbox"
                   checked={shareConfig.summary}
-                  onChange={(e) => setShareConfig({ ...shareConfig, summary: e.target.checked })}
+                  onChange={(event) => setShareConfig({ ...shareConfig, summary: event.target.checked })}
                 />
                 <span>{t('executiveSummary')}</span>
               </label>
@@ -2143,7 +3695,7 @@ export default function App() {
                 <input
                   type="checkbox"
                   checked={shareConfig.points}
-                  onChange={(e) => setShareConfig({ ...shareConfig, points: e.target.checked })}
+                  onChange={(event) => setShareConfig({ ...shareConfig, points: event.target.checked })}
                 />
                 <span>{t('keyPoints')}</span>
               </label>
@@ -2152,7 +3704,7 @@ export default function App() {
                 <input
                   type="checkbox"
                   checked={shareConfig.actions}
-                  onChange={(e) => setShareConfig({ ...shareConfig, actions: e.target.checked })}
+                  onChange={(event) => setShareConfig({ ...shareConfig, actions: event.target.checked })}
                 />
                 <span>{t('actionItems')}</span>
               </label>
@@ -2161,7 +3713,7 @@ export default function App() {
                 <input
                   type="checkbox"
                   checked={shareConfig.transcript}
-                  onChange={(e) => setShareConfig({ ...shareConfig, transcript: e.target.checked })}
+                  onChange={(event) => setShareConfig({ ...shareConfig, transcript: event.target.checked })}
                 />
                 <span>{t('transcriptFull')}</span>
               </label>
@@ -2179,17 +3731,17 @@ export default function App() {
             </div>
 
             <div className="share-btn-row">
-              <button onClick={printMeetingNotes} className="action-pill pill-secondary" style={{ flex: 1, justifyContent: 'center' }}>
+              <button type="button" onClick={printMeetingNotes} className="action-pill pill-secondary" style={{ flex: 1, justifyContent: 'center' }}>
                 <Printer size={14} /> <span>{t('printPdf')}</span>
               </button>
-              <button onClick={copyCustomNotes} className="action-pill pill-secondary" style={{ flex: 1, justifyContent: 'center' }}>
+              <button type="button" onClick={() => void copyCustomNotes()} className="action-pill pill-secondary" style={{ flex: 1, justifyContent: 'center' }}>
                 {copied ? <Check size={14} color="#4ade80" /> : <Copy size={14} />}
                 <span>{copied ? t('copied') : t('copyText')}</span>
               </button>
-              <button onClick={sendCustomToWhatsApp} className="action-pill pill-wa" style={{ flex: 1.2, justifyContent: 'center' }}>
+              <button type="button" onClick={sendCustomToWhatsApp} className="action-pill pill-wa" style={{ flex: 1.2, justifyContent: 'center' }}>
                 <Send size={14} /> <span>{t('sendWhatsApp')}</span>
               </button>
-              <button onClick={downloadCustomTextFile} className="action-pill pill-primary" style={{ flex: 1, justifyContent: 'center' }}>
+              <button type="button" onClick={downloadCustomTextFile} className="action-pill pill-primary" style={{ flex: 1, justifyContent: 'center' }}>
                 <Download size={14} /> <span>{t('downloadText')}</span>
               </button>
             </div>
@@ -2197,7 +3749,6 @@ export default function App() {
         </div>
       )}
 
-      {/* Toast Notifikasi */}
       {toasts.map((toast) => (
         <div
           key={toast.id}
@@ -2209,10 +3760,9 @@ export default function App() {
         </div>
       ))}
 
-      {/* Modal Sesi Baru */}
       {showCreateModal && (
         <div className="modal-backdrop-blur" onClick={() => setShowCreateModal(false)}>
-          <div className="glass-modal" onClick={(e) => e.stopPropagation()}>
+          <div className="glass-modal" onClick={(event) => event.stopPropagation()}>
             <div className="modal-header">
               <Plus size={18} color="#38bdf8" />
               <h4>{t('createMeeting')}</h4>
@@ -2225,7 +3775,7 @@ export default function App() {
                   required
                   placeholder={language === 'id' ? 'Misal: Evaluasi Mingguan' : 'e.g. Weekly Review'}
                   value={newTitle}
-                  onChange={(e) => setNewTitle(e.target.value)}
+                  onChange={(event) => setNewTitle(event.target.value)}
                 />
               </div>
 
@@ -2235,7 +3785,7 @@ export default function App() {
                   rows={3}
                   placeholder={language === 'id' ? 'Tujuan rapat...' : 'Meeting goals...'}
                   value={newDesc}
-                  onChange={(e) => setNewDesc(e.target.value)}
+                  onChange={(event) => setNewDesc(event.target.value)}
                 />
               </div>
 
