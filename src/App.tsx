@@ -7,6 +7,15 @@ import {
   ChevronDown, ChevronUp, ArrowDown
 } from 'lucide-react';
 import './App.css';
+import {
+  enqueueMeetingSync,
+  enqueueMeetingDelete,
+  flushSyncQueue,
+  getSyncQueueLength,
+  SYNC_QUEUE_EVENT
+} from './lib/offlineSync';
+import { supabase, isSupabaseConfigured } from './lib/supabase';
+import { Mp3Encoder } from '@breezystack/lamejs';
 
 interface ActionItem {
   task: string;
@@ -21,6 +30,14 @@ interface TranscriptSegment {
   isAmbiguous: boolean;
   speaker?: string;
   pinned?: boolean;
+}
+
+interface AuditFinding {
+  segmentId: string;
+  timestamp: string;
+  text: string;
+  reasons: string[];
+  suggestion: string;
 }
 
 type AppLanguage = 'id' | 'en';
@@ -44,6 +61,57 @@ interface OutputDirectoryHandle {
 
 interface WindowWithFileSystemAccess extends Window {
   showDirectoryPicker?: (options?: { mode?: 'read' | 'readwrite' }) => Promise<OutputDirectoryHandle>;
+}
+
+interface SpeechRecognitionAlternativeLike {
+  transcript: string;
+  confidence: number;
+}
+
+interface SpeechRecognitionResultLike {
+  isFinal: boolean;
+  length: number;
+  [index: number]: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionResultListLike {
+  length: number;
+  [index: number]: SpeechRecognitionResultLike;
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: SpeechRecognitionResultListLike;
+}
+
+interface SpeechRecognitionErrorEventLike {
+  error: string;
+  message?: string;
+}
+
+interface SpeechRecognitionLike {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+}
+
+type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
+
+interface WindowWithRecognition extends Window {
+  SpeechRecognition?: SpeechRecognitionConstructor;
+  webkitSpeechRecognition?: SpeechRecognitionConstructor;
+}
+
+interface BeforeInstallPromptEventLike extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
 }
 
 const translations = {
@@ -88,6 +156,9 @@ const translations = {
     chooseFiles: 'Pilih File',
     fileQueue: 'Antrean',
     processFiles: 'Ingest File',
+    processFilesCta: '✨ Generate Audio ke Transkrip',
+    processingTranscript: 'Memproses Transkrip...',
+    dropzoneHint: 'Seret file audio/dokumen atau klik di sini (MP3, M4A, AAC, OGG, WAV, WEBM, OPUS, AMR, 3GP, FLAC, PDF, DOCX)',
     processing: 'Memproses...',
     waiting: 'Menunggu',
     transcript: 'NEURAL TRANSCRIPT',
@@ -143,7 +214,7 @@ const translations = {
     save: 'Simpan',
     keyHelp: 'Kunci tersimpan di browser ini dan digunakan untuk mengirim file serta teks ke Google Gemini.',
     clearOldAudio: 'Bersihkan Audio Lama',
-    storageFullToast: 'Memori browser penuh — audio otomatis diamankan ke folder Downloads, perekaman lanjut',
+    storageFullToast: 'Memori browser penuh — rekaman mungkin tidak tersimpan otomatis. Segera ekspor manual.',
     storagePanel: 'Storage & Output Manager',
     storageUsed: 'Terpakai',
     storageQuota: 'Kuota',
@@ -176,7 +247,16 @@ const translations = {
     renameSpeaker: 'Ganti nama pembicara',
     importantPoint: '⭐ PENTING',
     pinnedBadge: 'Terdicatat',
-    createdWith: 'Dokumen dibuat dengan ABBA Smart Meeting'
+    createdWith: 'Dokumen dibuat dengan ABBA Smart Meeting',
+    viewerMode: 'Mode Viewer',
+    viewerOnlyRead: 'Hanya baca',
+    viewerExit: 'Keluar Mode Viewer',
+    viewerCodeLabel: 'Kode Viewer',
+    viewerCodeHelp: 'Bagikan kode ini agar penerima hanya bisa membaca rapat ini, tanpa bisa mengubah apa pun.',
+    viewerAuthTitle: 'Mode Viewer',
+    viewerAuthHelp: 'Hanya baca. Masukkan kode viewer yang diberikan pemilik rapat.',
+    viewerEnter: 'Buka Mode Viewer',
+    viewerInvalid: 'Kode viewer tidak ditemukan. Periksa kembali kode dari pemilik rapat.'
   },
   en: {
     settings: 'Settings',
@@ -219,6 +299,9 @@ const translations = {
     chooseFiles: 'Choose Files',
     fileQueue: 'Queue',
     processFiles: 'INGEST_FILES',
+    processFilesCta: '✨ Generate Audio to Transcript',
+    processingTranscript: 'Processing transcript...',
+    dropzoneHint: 'Drag audio/document files or click here (MP3, M4A, AAC, OGG, WAV, WEBM, OPUS, AMR, 3GP, FLAC, PDF, DOCX)',
     processing: 'Processing...',
     waiting: 'Waiting',
     transcript: 'NEURAL_DECODE',
@@ -307,7 +390,16 @@ const translations = {
     renameSpeaker: 'Rename Speaker',
     importantPoint: '⭐ IMPORTANT',
     pinnedBadge: 'Pinned',
-    createdWith: 'Document created with ABBA Smart Meeting'
+    createdWith: 'Document created with ABBA Smart Meeting',
+    viewerMode: 'Viewer Mode',
+    viewerOnlyRead: 'Read only',
+    viewerExit: 'Exit Viewer Mode',
+    viewerCodeLabel: 'Viewer Code',
+    viewerCodeHelp: 'Share this code so the recipient can only read this meeting, without editing anything.',
+    viewerAuthTitle: 'Viewer Mode',
+    viewerAuthHelp: 'Read only. Enter the viewer code from the meeting owner.',
+    viewerEnter: 'Open Viewer Mode',
+    viewerInvalid: 'Viewer code not found. Check the code from the meeting owner.'
   }
 } as const;
 
@@ -320,6 +412,7 @@ interface CaptureFile {
   status: CaptureFileStatus;
   progress: number;
   statusMessage?: string;
+  durationLabel?: string;
   completedChunks?: number[];
   error?: string;
 }
@@ -344,6 +437,7 @@ interface Meeting {
   action_items?: ActionItem[];
   audio_file_name?: string;
   audio_mime_type?: string;
+  viewer_code?: string;
   speakers?: string[];
 }
 
@@ -380,13 +474,45 @@ const LEGACY_MEETINGS_STORAGE_KEYS = ['meetings', 'abba_meetings'];
 const DEFAULT_MASTER_TOKEN_HASH = '3a3840e77ffb5f0996c9e3f6c7d57251e3ac671adfef7cd51d9049ac41bcef2e';
 const MAX_GEMINI_INLINE_FILE_SIZE = 20 * 1024 * 1024;
 const LARGE_AUDIO_THRESHOLD = 14 * 1024 * 1024;
-const AUDIO_SAMPLE_RATE = 12000;
-const AUDIO_CHUNK_SECONDS = 480;
+const AUDIO_SAMPLE_RATE = 16000;
+const AUDIO_CHUNK_SECONDS = 600;
 const AUDIO_CHUNK_OVERLAP_SECONDS = 2;
 const AUDIO_CHUNK_STEP_SECONDS = AUDIO_CHUNK_SECONDS - AUDIO_CHUNK_OVERLAP_SECONDS;
-const AUDIO_BITRATE_BPS = 24000;
+const AUDIO_BITRATE_BPS = 32000;
+const MP3_SAMPLE_RATE = 22050;
+const MP3_BITRATE_KBPS = 32;
+const MP3_BLOCK_SIZE = 1152;
+const SPECTRUM_BAR_COUNT = 20;
+const AUDIO_ARCHIVE_DB_NAME = 'abba_audio_store';
+const AUDIO_ARCHIVE_STORE = 'recordings';
 const STORAGE_SAFE_PERCENT = 80;
-const GEMINI_FILE_SIZE_WARNING = 'Ukuran file melebihi batas 20 MB untuk pemrosesan langsung. Kompres atau potong rekaman menjadi di bawah 20 MB.';
+const VIEWER_CODE_LENGTH = 8;
+const VIEWER_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const VIEWER_CODE_PATTERN = /^[A-Z0-9]{6,8}$/;
+const VIEWER_SESSION_STORAGE = 'abba_viewer_session';
+const RECOVERY_KEY_STORAGE = 'abba_master_recovery_hash';
+const LIVE_FALLBACK_DELAY_MS = 10_000;
+const LIVE_FALLBACK_CHUNK_MS = 10_000;
+// Batas arsip audio di IndexedDB: hanya sesi terbaru agar kuota browser aman.
+const MAX_STORED_AUDIO_SESSIONS = 6;
+const MIN_DECODE_MEMORY_BUDGET_BYTES = 256 * 1024 * 1024;
+const MAX_DECODE_MEMORY_BUDGET_BYTES = 1536 * 1024 * 1024;
+const MAX_GEMINI_CHUNK_BYTES = 15 * 1024 * 1024;
+// Rantai model Gemini: terbaru lebih dulu, model stabil terakhir sebagai jaring
+// pengaman. Model eksperimental (computer-use) tidak pernah dicoba. Model yang
+// menjawab 404 diingat lalu dilewati agar tidak menambah delay di panggilan lain.
+// Model stabil yang terverifikasi dipakai lebih dulu agar tidak ada panggilan
+// yang pasti berakhir 404; model lain hanya jaring pengaman.
+const GEMINI_MODEL_CHAIN = ['gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+const GEMINI_TRANSCRIBE_MODEL = 'gemini-2.5-flash';
+const GEMINI_FALLBACK_MODELS = GEMINI_MODEL_CHAIN.slice(1);
+const geminiUnavailableModels = new Set<string>();
+const GEMINI_UNSUPPORTED_MODEL_PATTERN = /computer[-_]?use|computeruse/i;
+const GEMINI_KEY_MISSING_MESSAGE = 'Gemini API Key belum tersedia. Buka Pengaturan -> Gemini API Key, tempel kunci, lalu simpan.';
+const ENV_GEMINI_API_KEY = (() => {
+  const env = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env ?? {};
+  return (env.VITE_GEMINI_API_KEY ?? '').trim();
+})();
 
 const hashTokenSHA256 = async (rawToken: string): Promise<string> => {
   const digest = await window.crypto.subtle.digest(
@@ -432,6 +558,42 @@ const createTranscriptSegment = (
     ...(pinned ? { pinned } : {})
   };
 };
+
+// ── Audit Sinyal (lokal, tanpa API key) ─────────────────────────────────────
+const AUDIT_FILLERS = /\b(?:eee+|emm+|hmmm+|eh|anu|apa\s+namanya|gitu(?:nya)?)\b/gi;
+const AUDIT_INCOMPLETE_ENDING = /\b(?:dan|atau|yang|untuk|dengan|karena|sehingga|tetapi|namun|di|ke|dari|pada|adalah|akan|sudah|belum)$/i;
+
+// Temukan alasan sebuah kalimat sulit dipahami + usulkan versi yang lebih rapi.
+const auditSegmentText = (
+  text: string,
+  confidence: number
+): { reasons: string[]; suggestion: string } | null => {
+  const reasons: string[] = [];
+  let suggestion = text.replace(AUDIT_FILLERS, ' ').replace(/\s{2,}/g, ' ').trim();
+  const repeated = /\b([\p{L}\p{N}]+)(?:\s+\1)+\b/giu.exec(text);
+  if (repeated) {
+    reasons.push('kata terulang "' + repeated[1] + '"');
+    suggestion = suggestion.replace(/\b([\p{L}\p{N}]+)(?:\s+\1)+\b/giu, '$1');
+  }
+  if (AUDIT_FILLERS.test(text)) reasons.push('filler percakapan (eee/emm/anu)');
+  AUDIT_FILLERS.lastIndex = 0;
+  if (AUDIT_INCOMPLETE_ENDING.test(text)) {
+    reasons.push('kalimat terpotong sebelum jeda');
+    suggestion = suggestion.replace(/[\s,;:]+$/, '') + '…';
+  }
+  if (confidence < 0.78) reasons.push('keyakinan model rendah (' + Math.round(confidence * 100) + '%)');
+  if (/\b(?:sekitar|kurang lebih|kira-kira|mungkin|tidak jelas|kurang jelas|tidak terdengar)\b/i.test(text)) {
+    reasons.push('keterangan tidak pasti');
+  }
+  if (!reasons.length) return null;
+  const normalized = suggestion.charAt(0).toUpperCase() + suggestion.slice(1);
+  return { reasons, suggestion: normalized || text };
+};
+
+// Segmen hasil Live Caption dikenali dari teksnya, karena transkrip tersimpan
+// selalu di-parse ulang menjadi segmen baru setiap kali dibaca.
+const collectLiveTextKeys = (segments: TranscriptSegment[]): Set<string> =>
+  new Set(segments.map((segment) => segment.text.trim().toLowerCase()));
 
 const transcriptToSegments = (value: string): TranscriptSegment[] => value
   .split(/\n/)
@@ -483,105 +645,186 @@ class GeminiHttpError extends Error {
   }
 }
 
-const callGeminiV1Beta = async (apiKey: string, parts: any[]): Promise<string> => {
-  const encodedApiKey = encodeURIComponent(apiKey);
-  const modelsResponse = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models?key=${encodedApiKey}`
-  );
-  if (!modelsResponse.ok) {
-    const errorBody = await modelsResponse.text();
-    throw new Error(`Gagal mengambil daftar model Gemini (HTTP ${modelsResponse.status}): ${errorBody || modelsResponse.statusText}`);
+class GeminiKeyMissingError extends Error {
+  constructor(message = GEMINI_KEY_MISSING_MESSAGE) {
+    super(message);
+    this.name = 'GeminiKeyMissingError';
   }
+}
 
-  const modelData: unknown = await modelsResponse.json();
-  if (!modelData || typeof modelData !== 'object' || !('models' in modelData) || !Array.isArray(modelData.models)) {
-    throw new Error('Respons daftar model Gemini tidak memiliki format yang valid.');
+type TranscriptStatusHandler = (message: string, progress?: number) => void;
+
+const GEMINI_QUOTA_MESSAGE = 'Kuota Gemini API habis atau permintaan terlalu sering (HTTP 429). Tunggu beberapa saat, lalu coba lagi atau gunakan API Key lain di Pengaturan.';
+const GEMINI_KEY_INVALID_MESSAGE = 'Gemini API Key ditolak. Periksa kembali kunci di Pengaturan -> Gemini API Key.';
+
+// Ubah badan error Gemini (raw JSON) menjadi satu kalimat yang layak ditampilkan
+// ke pengguna. Tampilan tidak boleh memuat JSON mentah atau nama field internal.
+const humanizeGeminiErrorBody = (message: string): string => {
+  const jsonStart = message.indexOf('{');
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(message.slice(jsonStart)) as { error?: { message?: unknown } };
+      const detail = parsed?.error?.message;
+      if (typeof detail === 'string' && detail.trim()) return detail.trim();
+    } catch {
+      // Badan bukan JSON valid — lanjut ke pembersihan di bawah.
+    }
   }
+  const cleaned = message.replace(/\s*\{[\s\S]*$/, '').trim();
+  return cleaned || 'tanpa detail';
+};
 
-  const excludedModelTerms = ['embedding', 'imagen', 'veo', 'aqa'];
-  const candidateModels = modelData.models
-    .filter((model: unknown): model is { name: string; supportedGenerationMethods: string[] } => {
-      if (!model || typeof model !== 'object' || !('name' in model) || !('supportedGenerationMethods' in model)) return false;
-      const candidate = model as { name?: unknown; supportedGenerationMethods?: unknown };
-      return typeof candidate.name === 'string'
-        && candidate.name.toLowerCase().includes('gemini')
-        && Array.isArray(candidate.supportedGenerationMethods)
-        && candidate.supportedGenerationMethods.includes('generateContent');
-    })
-    .filter((model) => !excludedModelTerms.some((term) => model.name.toLowerCase().includes(term)))
-    .sort((left, right) => {
-      const leftName = left.name.toLowerCase();
-      const rightName = right.name.toLowerCase();
-      const leftFlash = leftName.includes('flash');
-      const rightFlash = rightName.includes('flash');
-      if (leftFlash !== rightFlash) return leftFlash ? -1 : 1;
-
-      const flashPriority = ['gemini-3-flash-preview', 'gemini-3-flash', 'gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
-      const leftPriority = flashPriority.findIndex((modelName) => leftName.includes(modelName));
-      const rightPriority = flashPriority.findIndex((modelName) => rightName.includes(modelName));
-      const normalizedLeftPriority = leftPriority < 0 ? flashPriority.length : leftPriority;
-      const normalizedRightPriority = rightPriority < 0 ? flashPriority.length : rightPriority;
-      return normalizedLeftPriority - normalizedRightPriority || leftName.localeCompare(rightName);
-    });
-
-  if (!candidateModels.length) {
-    throw new Error('Tidak ditemukan model Gemini yang mendukung generateContent untuk API Key ini.');
+const describeGeminiError = (error: unknown): string => {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  if (error instanceof GeminiHttpError) {
+    if (error.status === 429) return GEMINI_QUOTA_MESSAGE;
+    if (error.status === 401 || error.status === 403) return GEMINI_KEY_INVALID_MESSAGE;
+    if (error.status === 400 && /api[\s_-]?key/i.test(message)) return GEMINI_KEY_INVALID_MESSAGE;
   }
+  if (/api[\s_-]?key not valid|API_KEY_INVALID|permission_denied|unauthenticated/i.test(message)) {
+    return GEMINI_KEY_INVALID_MESSAGE;
+  }
+  if (/quota|rate limit|resource_exhausted|HTTP 429/i.test(message)) return GEMINI_QUOTA_MESSAGE;
+  if (/failed to fetch|networkerror|network request failed|load failed/i.test(message)) {
+    return 'Koneksi ke Gemini gagal. Periksa jaringan lalu coba lagi.';
+  }
+  if (error instanceof GeminiHttpError && error.status) {
+    return `Gemini gagal (HTTP ${error.status}): ${humanizeGeminiErrorBody(message)}`;
+  }
+  return humanizeGeminiErrorBody(message) || 'Gemini tidak merespons. Coba lagi beberapa saat lagi.';
+};
 
-  const failures: string[] = [];
-  for (const model of candidateModels) {
+const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+
+interface GeminiCallOptions {
+  json?: boolean;
+  onStatus?: (message: string) => void;
+  signal?: AbortSignal;
+}
+
+const createAbortError = () => new DOMException('Proses dibatalkan oleh pengguna.', 'AbortError');
+
+const throwIfAborted = (signal?: AbortSignal) => {
+  if (signal?.aborted) throw createAbortError();
+};
+
+const isAbortError = (error: unknown): boolean =>
+  error instanceof DOMException ? error.name === 'AbortError' : false;
+
+const readGeminiErrorBody = async (response: Response): Promise<string> => {
+  try {
+    const body = await response.text();
+    return (body || response.statusText || 'tanpa detail').slice(0, 600);
+  } catch {
+    return response.statusText || 'tanpa detail';
+  }
+};
+
+const isRetryableGeminiStatus = (status: number) =>
+  status === 0 || status === 408 || status === 429 || status >= 500;
+
+const extractGeminiText = (result: unknown, modelName: string): string => {
+  if (!result || typeof result !== 'object' || !('candidates' in result) || !Array.isArray(result.candidates)) {
+    throw new Error(`Model ${modelName} mengembalikan respons Gemini yang tidak valid.`);
+  }
+  const candidate = result.candidates[0];
+  if (!candidate) {
+    const blocked = (result as { promptFeedback?: { blockReason?: string } }).promptFeedback?.blockReason;
+    throw new Error(blocked
+      ? `Gemini menolak memproses berkas ini (${blocked}).`
+      : `Model ${modelName} tidak menghasilkan kandidat teks.`);
+  }
+  const content = (candidate as { content?: { parts?: unknown[] } }).content;
+  const responseParts = content && Array.isArray(content.parts) ? content.parts : [];
+  const text = responseParts
+    .filter((part): part is { text: string } =>
+      Boolean(part && typeof part === 'object' && 'text' in part && typeof (part as { text?: unknown }).text === 'string'))
+    .map((part) => part.text)
+    .join('\n')
+    .trim();
+  if (!text) throw new Error(`Model ${modelName} tidak mengembalikan teks.`);
+  return text;
+};
+
+// Satu permintaan Gemini dengan retry otomatis 1x untuk gangguan jaringan,
+// rate limit sementara, dan error 5xx.
+const requestGeminiModel = async (
+  apiKey: string,
+  modelName: string,
+  body: unknown,
+  onStatus?: (message: string) => void,
+  signal?: AbortSignal
+): Promise<string> => {
+  const url = `${GEMINI_API_BASE}/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  let lastError: Error = new Error(`Gemini ${modelName} tidak merespons.`);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    throwIfAborted(signal);
+    if (attempt > 0) {
+      onStatus?.(`Koneksi terganggu, mencoba ulang ${modelName}...`);
+      await wait(1500);
+      throwIfAborted(signal);
+    }
     let response: Response;
     try {
-      response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/${model.name}:generateContent?key=${encodedApiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ parts }],
-            generationConfig: { responseMimeType: 'application/json' }
-          })
-        }
-      );
+      response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(signal ? { signal } : {})
+      });
     } catch (error) {
-      failures.push(`${model.name} (gagal terhubung: ${error instanceof Error ? error.message : 'kesalahan jaringan'})`);
+      if (isAbortError(error)) throw createAbortError();
+      lastError = new GeminiHttpError(0, `Gagal terhubung ke Gemini (${modelName}): ${error instanceof Error ? error.message : 'kesalahan jaringan'}`);
       continue;
     }
-
-    if (response.ok) {
-      const result: unknown = await response.json();
-      if (!result || typeof result !== 'object' || !('candidates' in result) || !Array.isArray(result.candidates)) {
-        throw new Error(`Model ${model.name} mengembalikan respons Gemini yang tidak valid.`);
-      }
-      const candidate = result.candidates[0];
-      if (!candidate || typeof candidate !== 'object' || !('content' in candidate)) {
-        throw new Error(`Model ${model.name} tidak menghasilkan kandidat teks.`);
-      }
-      const content = candidate.content;
-      if (!content || typeof content !== 'object' || !('parts' in content) || !Array.isArray(content.parts)) {
-        throw new Error(`Respons teks dari model ${model.name} tidak valid.`);
-      }
-      const text = content.parts
-        .filter((part: unknown): part is { text: string } =>
-          Boolean(part && typeof part === 'object' && 'text' in part && typeof part.text === 'string')
-        )
-        .map((part: { text: string }) => part.text)
-        .join('\n')
-        .trim();
-      if (!text) throw new Error(`Model ${model.name} tidak mengembalikan teks.`);
-      return text;
-    }
-    const errorBody = await response.text();
-    if (response.status === 429) {
-      throw new GeminiHttpError(429, `Gemini rate limit (HTTP 429) pada ${model.name}: ${errorBody || response.statusText}`);
-    }
-    failures.push(`${model.name} (HTTP ${response.status}: ${errorBody || response.statusText})`);
+    if (response.ok) return extractGeminiText(await response.json(), modelName);
+    const errorBody = await readGeminiErrorBody(response);
+    lastError = new GeminiHttpError(response.status, `Gemini ${modelName} HTTP ${response.status}: ${errorBody}`);
+    console.error(`[ABBA] Gemini ${modelName} gagal (HTTP ${response.status}):`, errorBody);
+    if (!isRetryableGeminiStatus(response.status)) break;
   }
+  throw lastError;
+};
 
-  const discoveredModels = candidateModels.map((model) => model.name).join(', ');
-  throw new Error(
-    `Semua kandidat model Gemini gagal. Model yang ditemukan untuk API Key ini: ${discoveredModels}. Detail kegagalan: ${failures.join(' | ')}`
-  );
+const callGeminiV1Beta = async (
+  apiKey: string,
+  parts: any[],
+  options: GeminiCallOptions = {}
+): Promise<string> => {
+  if (!apiKey) throw new GeminiKeyMissingError();
+  const body = {
+    contents: [{ role: 'user', parts }],
+    ...(options.json ? { generationConfig: { responseMimeType: 'application/json' } } : {})
+  };
+
+  const chain = [GEMINI_TRANSCRIBE_MODEL, ...GEMINI_FALLBACK_MODELS]
+    .filter((name) => !GEMINI_UNSUPPORTED_MODEL_PATTERN.test(name));
+  const failures: string[] = [];
+  for (const modelName of chain) {
+    throwIfAborted(options.signal);
+    // Model yang sudah terbukti tidak tersedia untuk kunci ini langsung dilewati.
+    if (geminiUnavailableModels.has(modelName)) continue;
+    try {
+      options.onStatus?.('Memproses dengan ' + modelName + '...');
+      return await requestGeminiModel(apiKey, modelName, body, options.onStatus, options.signal);
+    } catch (error) {
+      if (isAbortError(error)) throw createAbortError();
+      const message = error instanceof Error ? error.message : String(error);
+      const status = error instanceof GeminiHttpError ? error.status : 0;
+      const keyRejected = status === 401 || status === 403
+        || /api key not valid|api_key_invalid|permission_denied|unauthenticated|API key expired/i.test(message);
+      if (keyRejected) throw error;
+      if (status === 429) throw error;
+      if (status === 404 || /not found|not supported|does not exist|unknown model/i.test(message)) {
+        geminiUnavailableModels.add(modelName);
+        console.warn(`[ABBA] Model ${modelName} tidak tersedia; dilewati pada panggilan berikutnya.`);
+        continue;
+      }
+      console.error(`[ABBA] Model ${modelName} gagal (status ${status}):`, message);
+      failures.push(modelName + ': ' + message);
+    }
+  }
+  throw new Error(`Gemini tidak dapat memproses permintaan. ${failures.join(' | ') || 'Tidak ada model yang tersedia.'}`);
 };
 
 type FileKind = 'audio' | 'image' | 'pdf' | 'text' | 'office';
@@ -629,6 +872,72 @@ const getInlineMimeType = (file: File) => {
     pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   };
   return mimeTypes[extension || ''] || 'application/octet-stream';
+};
+
+// Tipe audio yang diterima Gemini API secara langsung.
+const GEMINI_NATIVE_AUDIO_MIME: Record<string, string> = {
+  mp3: 'audio/mp3',
+  wav: 'audio/wav',
+  aac: 'audio/aac',
+  flac: 'audio/flac',
+  ogg: 'audio/ogg',
+  opus: 'audio/ogg'
+};
+
+// Format WhatsApp/kontainer lain: MIME asli hanya dipakai bila konversi WAV gagal.
+const GEMINI_FALLBACK_AUDIO_MIME: Record<string, string> = {
+  m4a: 'audio/mp4',
+  mp4: 'audio/mp4',
+  webm: 'audio/webm',
+  '3gp': 'audio/3gpp',
+  amr: 'audio/amr'
+};
+
+const isGeminiNativeAudioFile = (file: File) =>
+  Boolean(GEMINI_NATIVE_AUDIO_MIME[getFileExtension(file)]);
+
+const resolveGeminiAudioMimeType = (file: File): string => {
+  const extension = getFileExtension(file);
+  if (GEMINI_NATIVE_AUDIO_MIME[extension]) return GEMINI_NATIVE_AUDIO_MIME[extension];
+  if (GEMINI_FALLBACK_AUDIO_MIME[extension]) return GEMINI_FALLBACK_AUDIO_MIME[extension];
+  const declared = getInlineMimeType(file).toLowerCase();
+  if (declared.includes('aac')) return 'audio/aac';
+  if (declared.includes('mpeg') || declared.includes('mp3')) return 'audio/mp3';
+  if (declared.includes('mp4') || declared.includes('m4a')) return 'audio/mp4';
+  if (declared.includes('opus') || declared.includes('ogg')) return 'audio/ogg';
+  if (declared.includes('flac')) return 'audio/flac';
+  if (declared.includes('wav')) return 'audio/wav';
+  if (declared.includes('webm')) return 'audio/webm';
+  if (declared.includes('amr')) return 'audio/amr';
+  if (declared.includes('3gpp')) return 'audio/3gpp';
+  return 'audio/aac';
+};
+
+// Dekode audio ke PCM. Safari/beberapa WebView menolak opsi sampleRate pada
+// AudioContext, jadi selalu ada fallback ke AudioContext biasa.
+const decodeAudioBlob = async (blob: Blob): Promise<AudioBuffer> => {
+  if (typeof AudioContext === 'undefined') {
+    throw new Error('Browser ini tidak mendukung Web Audio API untuk membaca audio.');
+  }
+  const data = await blob.arrayBuffer();
+  let buffer: AudioBuffer | null = null;
+  try {
+    const preferred = new AudioContext({ sampleRate: AUDIO_SAMPLE_RATE });
+    try {
+      buffer = await preferred.decodeAudioData(data.slice(0));
+    } finally {
+      void preferred.close().catch(() => undefined);
+    }
+  } catch (error) {
+    console.warn('[ABBA] Dekode 16 kHz gagal, memakai sample rate bawaan perangkat:', error);
+  }
+  if (buffer) return buffer;
+  const fallback = new AudioContext();
+  try {
+    return await fallback.decodeAudioData(data);
+  } finally {
+    void fallback.close().catch(() => undefined);
+  }
 };
 
 const parseXml = (xml: string, fileName: string) => {
@@ -803,8 +1112,9 @@ const getAudioDuration = (file: File): Promise<number> => new Promise((resolve, 
   audio.src = url;
 });
 
-const encodeMonoPcmWav = (audioBuffer: AudioBuffer): Blob => {
-  const samples = audioBuffer.getChannelData(0);
+// Menulis WAV mono 16-bit langsung dari view sampel supaya pemrosesan chunk
+// tidak menggandakan memori (tanpa AudioBuffer tambahan per potongan).
+const encodeMonoPcmWavFromSamples = (samples: Float32Array, sampleRate: number): Blob => {
   const wavBuffer = new ArrayBuffer(44 + samples.length * 2);
   const view = new DataView(wavBuffer);
   const writeString = (offset: number, value: string) => {
@@ -817,8 +1127,8 @@ const encodeMonoPcmWav = (audioBuffer: AudioBuffer): Blob => {
   view.setUint32(16, 16, true);
   view.setUint16(20, 1, true);
   view.setUint16(22, 1, true);
-  view.setUint32(24, AUDIO_SAMPLE_RATE, true);
-  view.setUint32(28, AUDIO_SAMPLE_RATE * 2, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
   view.setUint16(32, 2, true);
   view.setUint16(34, 16, true);
   writeString(36, 'data');
@@ -830,6 +1140,9 @@ const encodeMonoPcmWav = (audioBuffer: AudioBuffer): Blob => {
   return new Blob([wavBuffer], { type: 'audio/wav' });
 };
 
+const encodeMonoPcmWav = (audioBuffer: AudioBuffer): Blob =>
+  encodeMonoPcmWavFromSamples(audioBuffer.getChannelData(0), audioBuffer.sampleRate);
+
 const formatAudioTimestamp = (seconds: number) => {
   const wholeSeconds = Math.floor(seconds);
   const hours = Math.floor(wholeSeconds / 3600);
@@ -839,6 +1152,199 @@ const formatAudioTimestamp = (seconds: number) => {
 };
 
 const wait = (milliseconds: number) => new Promise((resolve) => window.setTimeout(resolve, milliseconds));
+
+const timestampToSeconds = (timestamp: string): number => {
+  const parts = timestamp.split(':').map((part) => Number(part));
+  let total = 0;
+  for (const part of parts) total = total * 60 + (Number.isFinite(part) ? part : 0);
+  return total;
+};
+
+// Gabungkan transkrip lama + baru tanpa duplikat (timestamp + teks sama).
+const mergeTranscriptSegments = (
+  existing: TranscriptSegment[],
+  incoming: TranscriptSegment[]
+): TranscriptSegment[] => {
+  const seen = new Set<string>();
+  const merged: TranscriptSegment[] = [];
+  for (const segment of [...existing, ...incoming]) {
+    const key = segment.timestamp + '|' + segment.text.trim().toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(segment);
+  }
+  return merged.sort((left, right) => timestampToSeconds(left.timestamp) - timestampToSeconds(right.timestamp));
+};
+
+// Ekstensi nama file mengikuti MIME blob agar Gemini menerima mimeType yang benar.
+const getAudioExtensionFromBlob = (blob: Blob): string => {
+  const type = (blob.type || '').toLowerCase();
+  if (type.includes('mp4') || type.includes('m4a')) return 'm4a';
+  if (type.includes('mpeg') || type.includes('mp3')) return 'mp3';
+  if (type.includes('aac')) return 'aac';
+  if (type.includes('ogg') || type.includes('opus')) return 'ogg';
+  if (type.includes('wav')) return 'wav';
+  if (type.includes('amr')) return 'amr';
+  if (type.includes('3gpp')) return '3gp';
+  return 'webm';
+};
+
+interface AudioArchiveRecord {
+  key: string;
+  namespace: string;
+  meetingId: string;
+  fileName: string;
+  mimeType: string;
+  size: number;
+  savedAt: number;
+  blob: Blob;
+}
+
+const getAudioArchiveKey = (namespace: string, meetingId: string) => namespace + ':' + meetingId;
+
+// IndexedDB khusus audio ('abba_audio_store'): rekaman tetap awet setelah refresh.
+const openAudioArchiveDatabase = (): Promise<IDBDatabase> => new Promise((resolve, reject) => {
+  if (typeof indexedDB === 'undefined') {
+    reject(new Error('IndexedDB tidak tersedia di browser ini.'));
+    return;
+  }
+  const request = indexedDB.open(AUDIO_ARCHIVE_DB_NAME, 1);
+  request.onupgradeneeded = () => {
+    const database = request.result;
+    if (!database.objectStoreNames.contains(AUDIO_ARCHIVE_STORE)) {
+      database.createObjectStore(AUDIO_ARCHIVE_STORE, { keyPath: 'key' });
+    }
+  };
+  request.onsuccess = () => resolve(request.result);
+  request.onerror = () => reject(request.error || new Error('Arsip audio tidak dapat dibuka.'));
+});
+
+const saveRecordingArchive = async (record: AudioArchiveRecord): Promise<void> => {
+  const database = await openAudioArchiveDatabase();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction(AUDIO_ARCHIVE_STORE, 'readwrite');
+      transaction.objectStore(AUDIO_ARCHIVE_STORE).put(record);
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error || new Error('Arsip audio gagal disimpan.'));
+      transaction.onabort = () => reject(transaction.error || new Error('Penyimpanan arsip audio dibatalkan.'));
+    });
+  } finally {
+    database.close();
+  }
+};
+
+const loadRecordingArchive = async (namespace: string, meetingId: string): Promise<Blob | null> => {
+  try {
+    const database = await openAudioArchiveDatabase();
+    try {
+      return await new Promise<Blob | null>((resolve, reject) => {
+        const request = database.transaction(AUDIO_ARCHIVE_STORE, 'readonly')
+          .objectStore(AUDIO_ARCHIVE_STORE)
+          .get(getAudioArchiveKey(namespace, meetingId));
+        request.onsuccess = () => {
+          const record = request.result as AudioArchiveRecord | undefined;
+          resolve(record?.blob && record.blob.size > 0 ? record.blob : null);
+        };
+        request.onerror = () => reject(request.error || new Error('Arsip audio tidak dapat dibaca.'));
+      });
+    } finally {
+      database.close();
+    }
+  } catch (error) {
+    console.warn('[ABBA] Arsip audio tidak dapat dibaca:', error);
+    return null;
+  }
+};
+
+const deleteRecordingArchive = async (namespace: string, meetingId: string): Promise<void> => {
+  try {
+    const database = await openAudioArchiveDatabase();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const transaction = database.transaction(AUDIO_ARCHIVE_STORE, 'readwrite');
+        transaction.objectStore(AUDIO_ARCHIVE_STORE).delete(getAudioArchiveKey(namespace, meetingId));
+        transaction.oncomplete = () => resolve();
+        transaction.onerror = () => reject(transaction.error || new Error('Arsip audio gagal dihapus.'));
+      });
+    } finally {
+      database.close();
+    }
+  } catch (error) {
+    console.warn('[ABBA] Arsip audio gagal dihapus:', error);
+  }
+};
+
+// Jaga kuota browser: arsip audio lama dipangkas otomatis sehingga hanya sesi
+// terbaru yang tersimpan. Metadata rapat tidak pernah dihapus di sini.
+const pruneRecordingArchives = async (namespace: string, keepMeetingIds: string[]): Promise<void> => {
+  try {
+    const database = await openAudioArchiveDatabase();
+    try {
+      const records = await new Promise<AudioArchiveRecord[]>((resolve, reject) => {
+        const request = database.transaction(AUDIO_ARCHIVE_STORE, 'readonly')
+          .objectStore(AUDIO_ARCHIVE_STORE)
+          .getAll();
+        request.onsuccess = () => resolve((request.result as AudioArchiveRecord[]) ?? []);
+        request.onerror = () => reject(request.error || new Error('Arsip audio tidak dapat dibaca.'));
+      });
+      const keep = new Set(keepMeetingIds.map((meetingId) => getAudioArchiveKey(namespace, meetingId)));
+      const stale = records
+        .filter((record) => record.namespace === namespace && !keep.has(record.key))
+        .sort((left, right) => right.savedAt - left.savedAt)
+        .slice(Math.max(0, MAX_STORED_AUDIO_SESSIONS - keep.size));
+      if (!stale.length) return;
+      await new Promise<void>((resolve, reject) => {
+        const transaction = database.transaction(AUDIO_ARCHIVE_STORE, 'readwrite');
+        const store = transaction.objectStore(AUDIO_ARCHIVE_STORE);
+        for (const record of stale) store.delete(record.key);
+        transaction.oncomplete = () => resolve();
+        transaction.onerror = () => reject(transaction.error || new Error('Arsip audio lama gagal dipangkas.'));
+      });
+    } finally {
+      database.close();
+    }
+  } catch (error) {
+    console.warn('[ABBA] Pemangkasan arsip audio dilewati:', error);
+  }
+};
+
+// Konversi rekaman ke MP3 mono 32 kbps / 22.05 kHz (±240 KB per menit) memakai lamejs.
+// Resampling lewat OfflineAudioContext agar hasilnya konstan di semua perangkat.
+const encodeBlobToMp3 = async (source: Blob): Promise<Blob> => {
+  const buffer = await decodeAudioBlob(source);
+  if (!buffer.length) throw new Error('Audio rekaman kosong.');
+  const OfflineContext = window.OfflineAudioContext
+    || (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext }).webkitOfflineAudioContext;
+  if (!OfflineContext) throw new Error('Browser ini tidak mendukung konversi MP3.');
+  const frameCount = Math.max(1, Math.ceil(buffer.duration * MP3_SAMPLE_RATE));
+  const offline = new OfflineContext(1, frameCount, MP3_SAMPLE_RATE);
+  const node = offline.createBufferSource();
+  node.buffer = buffer;
+  node.connect(offline.destination);
+  node.start(0);
+  const rendered = await offline.startRendering();
+  const samples = rendered.getChannelData(0);
+  const encoder = new Mp3Encoder(1, MP3_SAMPLE_RATE, MP3_BITRATE_KBPS);
+  const parts: Uint8Array[] = [];
+  let block = 0;
+  for (let offset = 0; offset < samples.length; offset += MP3_BLOCK_SIZE) {
+    const end = Math.min(offset + MP3_BLOCK_SIZE, samples.length);
+    const pcm = new Int16Array(end - offset);
+    for (let index = offset; index < end; index += 1) {
+      const value = Math.max(-1, Math.min(1, samples[index]));
+      pcm[index - offset] = value < 0 ? value * 0x8000 : value * 0x7fff;
+    }
+    const chunk = encoder.encodeBuffer(pcm);
+    if (chunk.length > 0) parts.push(new Uint8Array(chunk));
+    block += 1;
+    // Beri napas ke UI tiap 64 blok agar halaman tidak membeku saat encoding lama.
+    if (block % 64 === 0) await new Promise((resolve) => window.setTimeout(resolve, 0));
+  }
+  const tail = encoder.flush();
+  if (tail.length > 0) parts.push(new Uint8Array(tail));
+  return new Blob(parts as BlobPart[], { type: 'audio/mpeg' });
+};
 
 const readFileAsText = (file: File): Promise<string> => new Promise((resolve, reject) => {
   const reader = new FileReader();
@@ -859,6 +1365,11 @@ const parseJsonObject = (text: string): Record<string, unknown> => {
   return parsed as Record<string, unknown>;
 };
 
+const LIST_MARKER_PATTERN = /^\s*(?:[-*\u2022\u00b7\u2013\u2014]+|\d{1,2}[.)]|\(\d{1,2}\)|[a-zA-Z][.)])\s+/;
+
+const cleanKeyPoint = (value: string): string =>
+  value.replace(LIST_MARKER_PATTERN, '').replace(/\s+/g, ' ').trim();
+
 const normalizeGeneratedNotes = (value: Record<string, unknown>): GeneratedNotes => {
   const actionItems = Array.isArray(value.action_items)
     ? value.action_items
@@ -875,7 +1386,10 @@ const normalizeGeneratedNotes = (value: Record<string, unknown>): GeneratedNotes
   return {
     executive_summary: typeof value.executive_summary === 'string' ? value.executive_summary : '',
     key_points: Array.isArray(value.key_points)
-      ? value.key_points.filter((point): point is string => typeof point === 'string')
+      ? value.key_points
+        .filter((point): point is string => typeof point === 'string')
+        .map(cleanKeyPoint)
+        .filter(Boolean)
       : [],
     action_items: actionItems,
   };
@@ -934,6 +1448,7 @@ const normalizeStoredMeeting = (value: unknown): Meeting | null => {
     } : {}),
     ...(typeof meeting.audio_file_name === 'string' ? { audio_file_name: meeting.audio_file_name } : {}),
     ...(typeof meeting.audio_mime_type === 'string' ? { audio_mime_type: meeting.audio_mime_type } : {}),
+    ...(typeof meeting.viewer_code === 'string' ? { viewer_code: meeting.viewer_code } : {}),
     ...(Array.isArray(meeting.speakers) ? { speakers: meeting.speakers.filter((s): s is string => typeof s === 'string') } : {})
   };
 };
@@ -1324,6 +1839,7 @@ const isBackupMeeting = (value: unknown): value is Meeting & { audio_data?: stri
     )))
     && (meeting.audio_file_name === undefined || typeof meeting.audio_file_name === 'string')
     && (meeting.audio_mime_type === undefined || typeof meeting.audio_mime_type === 'string')
+    && (meeting.viewer_code === undefined || typeof meeting.viewer_code === 'string')
     && (meeting.audio_data === undefined || typeof meeting.audio_data === 'string');
 };
 
@@ -1375,7 +1891,16 @@ const MEETINGS_SNAPSHOT_PREFIX = 'abba_meetings_state_';
 const SELECTED_MEETING_PREFIX = 'abba_selected_meeting_';
 const OUTPUT_HISTORY_STORAGE = 'abba_output_history';
 const LANGUAGE_STORAGE = 'abba_app_language';
-
+// Kunci kanonik lintas perangkat: metadata rapat & sesi aktif selalu tercermin
+// di sini agar tidak hilang saat refresh (sinkron juga ke Supabase).
+const MEETINGS_STORAGE_V1 = 'abba_meetings_v1';
+const SELECTED_MEETING_STORAGE_V1 = 'abba_selected_meeting_id';
+// DirectoryHandle disimpan di IndexedDB supaya izin folder tetap dikenali
+// setelah aplikasi ditutup dan dibuka kembali (auto-save senyap).
+const DIRECTORY_HANDLE_DB = 'abba_directory_store';
+const DIRECTORY_HANDLE_STORE = 'handles';
+const DIRECTORY_HANDLE_KEY = 'output_folder';
+const LIVE_CAPTION_STORAGE = 'abba_live_caption_enabled';
 const ACCEPTED_INGEST_EXTENSIONS = [
   '.mp3', '.m4a', '.wav', '.ogg', '.webm', '.aac', '.opus', '.amr', '.3gp', '.flac',
   '.jpg', '.jpeg', '.png', '.webp', '.pdf', '.txt', '.csv', '.docx', '.xlsx', '.pptx'
@@ -1386,6 +1911,63 @@ const shiftTimestamp = (timestamp: string, offsetSeconds: number) => {
   let total = 0;
   for (const part of parts) total = total * 60 + (Number.isFinite(part) ? part : 0);
   return formatAudioTimestamp(total + offsetSeconds);
+};
+
+const createViewerCode = (): string => {
+  const bytes = new Uint8Array(VIEWER_CODE_LENGTH);
+  window.crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => VIEWER_CODE_ALPHABET[byte % VIEWER_CODE_ALPHABET.length]).join('');
+};
+
+const normalizeViewerCode = (value: string) =>
+  value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, VIEWER_CODE_LENGTH);
+
+const generateRecoveryKey = (): string => {
+  const block = () => Math.random().toString(36).slice(2, 6).toUpperCase().padEnd(4, 'X');
+  return 'RECOVERY-' + block() + '-' + block() + '-' + block();
+};
+
+const getDecodeMemoryBudgetBytes = (): number => {
+  const deviceMemory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  const gigabytes = typeof deviceMemory === 'number' && deviceMemory > 0 ? deviceMemory : 4;
+  return Math.min(
+    MAX_DECODE_MEMORY_BUDGET_BYTES,
+    Math.max(MIN_DECODE_MEMORY_BUDGET_BYTES, gigabytes * 1024 * 1024 * 1024 * 0.25)
+  );
+};
+
+const findLocalViewerMeeting = (code: string): Meeting | null => {
+  const candidateKeys = [MEETINGS_STORAGE_V1, ...Object.keys(localStorage).filter((key) => key.startsWith(MEETINGS_SNAPSHOT_PREFIX))];
+  for (const key of candidateKeys) {
+    try {
+      const parsed: unknown = JSON.parse(localStorage.getItem(key) ?? 'null');
+      if (!Array.isArray(parsed)) continue;
+      for (const item of parsed) {
+        const meeting = normalizeStoredMeeting(item);
+        if (meeting?.viewer_code && normalizeViewerCode(meeting.viewer_code) === code) return meeting;
+      }
+    } catch {
+      // snapshot rusak diabaikan
+    }
+  }
+  return null;
+};
+
+const fetchMeetingByViewerCode = async (rawCode: string): Promise<Meeting | null> => {
+  const code = normalizeViewerCode(rawCode);
+  if (!VIEWER_CODE_PATTERN.test(code)) return null;
+  if (isSupabaseConfigured && supabase) {
+    try {
+      const { data, error } = await supabase.rpc('get_meeting_by_viewer_code', { p_code: code });
+      if (error) console.warn('Kode viewer tidak dapat diverifikasi lewat Supabase:', error.message);
+      const row: unknown = Array.isArray(data) ? data[0] : data;
+      const meeting = row ? normalizeStoredMeeting(row) : null;
+      if (meeting) return meeting;
+    } catch (error) {
+      console.warn('Permintaan viewer Supabase gagal, memakai arsip lokal:', error);
+    }
+  }
+  return findLocalViewerMeeting(code);
 };
 
 const sanitizeFileName = (value: string) =>
@@ -1403,6 +1985,11 @@ const downloadBlobFile = (data: Blob | string, fileName: string) => {
   anchor.click();
   anchor.remove();
   URL.revokeObjectURL(url);
+};
+
+const isDirectoryPickerSupported = () => {
+  const picker = (window as unknown as WindowWithFileSystemAccess).showDirectoryPicker;
+  return 'showDirectoryPicker' in window && typeof picker === 'function';
 };
 
 const ensureDirectoryPermission = async (handle: OutputDirectoryHandle): Promise<boolean> => {
@@ -1423,6 +2010,56 @@ const writeFileToDirectory = async (
   await writable.write(data);
   await writable.close();
 };
+
+const openDirectoryHandleDatabase = (): Promise<IDBDatabase> =>
+  new Promise((resolve, reject) => {
+    const request = indexedDB.open(DIRECTORY_HANDLE_DB, 1);
+    request.onupgradeneeded = () => {
+      const database = request.result;
+      if (!database.objectStoreNames.contains(DIRECTORY_HANDLE_STORE)) {
+        database.createObjectStore(DIRECTORY_HANDLE_STORE);
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error('Database folder lokal tidak dapat dibuka.'));
+  });
+
+const saveDirectoryHandle = async (handle: OutputDirectoryHandle): Promise<void> => {
+  const database = await openDirectoryHandleDatabase();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = database.transaction(DIRECTORY_HANDLE_STORE, 'readwrite');
+      transaction.objectStore(DIRECTORY_HANDLE_STORE).put(handle, DIRECTORY_HANDLE_KEY);
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error || new Error('Folder lokal gagal disimpan.'));
+      transaction.onabort = () => reject(transaction.error || new Error('Penyimpanan folder lokal dibatalkan.'));
+    });
+  } finally {
+    database.close();
+  }
+};
+
+const loadDirectoryHandle = async (): Promise<OutputDirectoryHandle | null> => {
+  if (typeof indexedDB === 'undefined') return null;
+  const database = await openDirectoryHandleDatabase();
+  try {
+    return await new Promise<OutputDirectoryHandle | null>((resolve, reject) => {
+      const request = database.transaction(DIRECTORY_HANDLE_STORE, 'readonly')
+        .objectStore(DIRECTORY_HANDLE_STORE)
+        .get(DIRECTORY_HANDLE_KEY);
+      request.onsuccess = () => resolve((request.result as OutputDirectoryHandle | undefined) ?? null);
+      request.onerror = () => reject(request.error || new Error('Folder lokal tidak dapat dibaca.'));
+    });
+  } finally {
+    database.close();
+  }
+};
+
+const LIVE_SPEECH_SUPPORTED = typeof window !== 'undefined'
+  && Boolean(
+    (window as WindowWithRecognition).SpeechRecognition
+    || (window as WindowWithRecognition).webkitSpeechRecognition
+  );
 
 const loadAppMeta = async (namespace: string): Promise<AppMetaRecord | null> => {
   const database = await openMeetingDatabase();
@@ -1526,6 +2163,7 @@ export default function App() {
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [recordingError, setRecordingError] = useState('');
   const [isSyncingAudio, setIsSyncingAudio] = useState(false);
+  const [transcriptStatus, setTranscriptStatus] = useState('');
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [audioVersion, setAudioVersion] = useState(0);
   const [audioBlobSizes, setAudioBlobSizes] = useState<Record<string, number>>({});
@@ -1569,21 +2207,75 @@ export default function App() {
 
   const [captureFiles, setCaptureFiles] = useState<CaptureFile[]>([]);
   const [isIngesting, setIsIngesting] = useState(false);
+  const [ingestProgress, setIngestProgress] = useState(0);
+  const [syncProgress, setSyncProgress] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const [isUploadOpen, setIsUploadOpen] = useState(true);
   const [isOnline, setIsOnline] = useState(() => navigator.onLine);
+  const [viewerMeeting, setViewerMeeting] = useState<Meeting | null>(null);
+  const [viewerCodeInput, setViewerCodeInput] = useState('');
+  const [viewerError, setViewerError] = useState('');
+  const [viewerLoading, setViewerLoading] = useState(false);
+  const [syncQueueCount, setSyncQueueCount] = useState(0);
+  const [liveCaption, setLiveCaption] = useState('');
+  const [liveInterim, setLiveInterim] = useState('');
+  const [installAvailable, setInstallAvailable] = useState(false);
+  const [liveCaptionEnabled, setLiveCaptionEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(LIVE_CAPTION_STORAGE);
+      if (saved === '1') return LIVE_SPEECH_SUPPORTED;
+      if (saved === '0') return false;
+    } catch {
+      // preferensi tidak tersedia (mode privat)
+    }
+    // Default aktif: transkrip real-time berjalan setiap kali merekam.
+    return LIVE_SPEECH_SUPPORTED;
+  });
+  const [micPermission, setMicPermission] = useState<'unknown' | 'granted' | 'denied' | 'prompt'>('unknown');
+  const [liveSpeechNotice, setLiveSpeechNotice] = useState('');
+  const [auditFindings, setAuditFindings] = useState<AuditFinding[]>([]);
+  const [authTab, setAuthTab] = useState<'token' | 'email' | 'recovery'>('token');
+  const [emailDraft, setEmailDraft] = useState('');
+  const [passwordDraft, setPasswordDraft] = useState('');
+  const [emailLoading, setEmailLoading] = useState(false);
+  const [authNotice, setAuthNotice] = useState('');
+  const [recoveryDraft, setRecoveryDraft] = useState('');
+  const [recoveryKeyPreview, setRecoveryKeyPreview] = useState('');
 
   const backupRestoreRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+  // Blob rekaman terakhir disimpan di memori: sumber utama tombol "Sync Audio Akurat"
+  // ketika IndexedDB/penyimpanan browser gagal menulis audio.
+  const activeAudioBlobRef = useRef<{ meetingId: string; blob: Blob } | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const analyserFrameRef = useRef<number | null>(null);
+  const spectrumRef = useRef<HTMLDivElement | null>(null);
   const recordingIntervalRef = useRef<number | null>(null);
   const reviewListRef = useRef<HTMLDivElement | null>(null);
+  // AbortController aktif untuk proses DATA INGEST agar tombol "Batal"
+  // bisa menghentikan permintaan Gemini yang sedang berjalan.
+  const ingestAbortRef = useRef<AbortController | null>(null);
   const meetingsRef = useRef<Meeting[]>([]);
   const outputFolderRef = useRef<OutputDirectoryHandle | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const recordingStartingRef = useRef(false);
+  const micPermissionRef = useRef<'unknown' | 'granted' | 'denied' | 'prompt'>('unknown');
+  const liveCaptionEnabledRef = useRef(false);
+  const recordingBaselineRef = useRef<TranscriptSegment[]>([]);
+  // Segmen Live Caption yang sudah dikunci & tersimpan selama rekaman berjalan.
+  const liveSegmentsRef = useRef<TranscriptSegment[]>([]);
+  const liveFinalRef = useRef('');
+  const recordingMeetingIdRef = useRef<string | null>(null);
+  const recordingStartedAtRef = useRef(0);
+  const liveUtteranceStartRef = useRef<number | null>(null);
+  const liveFallbackTimerRef = useRef<number | null>(null);
+  const liveFallbackActiveRef = useRef(false);
+  const liveFallbackBusyRef = useRef(false);
+  const installPromptRef = useRef<BeforeInstallPromptEventLike | null>(null);
+  const syncSnapshotRef = useRef<Map<string, string>>(new Map());
   useEffect(() => {
     meetingsRef.current = meetings;
   }, [meetings]);
@@ -1591,6 +2283,77 @@ export default function App() {
   useEffect(() => {
     outputFolderRef.current = outputFolderHandle;
   }, [outputFolderHandle]);
+
+  // Pulihkan DirectoryHandle dari IndexedDB: izin yang sudah pernah diberikan
+  // tetap berlaku sehingga rekaman berikutnya tersimpan tanpa dialog apa pun.
+  useEffect(() => {
+    let active = true;
+    void loadDirectoryHandle()
+      .then((handle) => {
+        if (!active || !handle) return;
+        outputFolderRef.current = handle;
+        setOutputFolderHandle(handle);
+      })
+      .catch((error) => console.warn('Folder lokal tersimpan tidak dapat dipulihkan:', error));
+    return () => { active = false; };
+  }, []);
+
+  // Tombol "Instal Aplikasi" muncul saat browser menyiapkan PWA (Windows/Mac/Android).
+  useEffect(() => {
+    const handlePrompt = (event: Event) => {
+      event.preventDefault();
+      installPromptRef.current = event as BeforeInstallPromptEventLike;
+      setInstallAvailable(true);
+    };
+    const handleInstalled = () => {
+      installPromptRef.current = null;
+      setInstallAvailable(false);
+    };
+    const standalone = window.matchMedia?.('(display-mode: standalone)').matches
+      || (navigator as Navigator & { standalone?: boolean }).standalone === true;
+    if (standalone) setInstallAvailable(false);
+    window.addEventListener('beforeinstallprompt', handlePrompt);
+    window.addEventListener('appinstalled', handleInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', handlePrompt);
+      window.removeEventListener('appinstalled', handleInstalled);
+    };
+  }, []);
+
+  // Status izin mikrofon disimpan di state: SpeechRecognition hanya dijalankan
+  // bila izin sudah 'granted', sehingga tidak pernah memunculkan dialog baru.
+  useEffect(() => {
+    const apply = (state: PermissionState) => {
+      const next = state === 'granted' || state === 'denied' ? state : 'prompt';
+      micPermissionRef.current = next;
+      setMicPermission(next);
+    };
+    const permissions = navigator.permissions;
+    if (!permissions?.query) return;
+    let status: PermissionStatus | null = null;
+    let active = true;
+    void permissions.query({ name: 'microphone' as PermissionName })
+      .then((result) => {
+        if (!active) return;
+        status = result;
+        apply(result.state);
+        result.onchange = () => apply(result.state);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+      if (status) status.onchange = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    liveCaptionEnabledRef.current = liveCaptionEnabled;
+    try {
+      localStorage.setItem(LIVE_CAPTION_STORAGE, liveCaptionEnabled ? '1' : '0');
+    } catch (error) {
+      console.warn('Preferensi Live Caption gagal disimpan:', error);
+    }
+  }, [liveCaptionEnabled]);
 
   const pushToast = useCallback((message: string, type: ToastKind = 'info') => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -1632,6 +2395,37 @@ export default function App() {
       window.removeEventListener('offline', update);
     };
   }, []);
+
+  useEffect(() => {
+    const saved = localStorage.getItem(VIEWER_SESSION_STORAGE);
+    if (!saved) return;
+    try {
+      const meeting = normalizeStoredMeeting(JSON.parse(saved));
+      if (meeting) setViewerMeeting(meeting);
+    } catch (error) {
+      console.error('Sesi viewer tersimpan tidak valid:', error);
+      localStorage.removeItem(VIEWER_SESSION_STORAGE);
+    }
+  }, []);
+
+  useEffect(() => {
+    const updateSyncCount = () => setSyncQueueCount(getSyncQueueLength());
+    updateSyncCount();
+    const handleOnline = () => {
+      pushToast('Koneksi pulih — mengirim antrean sinkronisasi ke Supabase...', 'info');
+      void flushSyncQueue().then(updateSyncCount);
+    };
+    window.addEventListener(SYNC_QUEUE_EVENT, updateSyncCount);
+    window.addEventListener('online', handleOnline);
+    const interval = window.setInterval(() => {
+      void flushSyncQueue().then(updateSyncCount);
+    }, 20000);
+    return () => {
+      window.removeEventListener(SYNC_QUEUE_EVENT, updateSyncCount);
+      window.removeEventListener('online', handleOnline);
+      window.clearInterval(interval);
+    };
+  }, [pushToast]);
 
   useEffect(() => {
     localStorage.setItem(OUTPUT_HISTORY_STORAGE, JSON.stringify(outputHistory.slice(0, 40)));
@@ -1770,7 +2564,7 @@ export default function App() {
         }
       }
       const byId = new Map(stored.map((meeting) => [meeting.id, meeting]));
-      const snapshot = localStorage.getItem(snapshotKey);
+      const snapshot = localStorage.getItem(snapshotKey) ?? localStorage.getItem(MEETINGS_STORAGE_V1);
       if (snapshot) {
         try {
           const parsed: unknown = JSON.parse(snapshot);
@@ -1787,7 +2581,8 @@ export default function App() {
       const next = [...byId.values()].sort(
         (left, right) => Date.parse(right.meeting_date) - Date.parse(left.meeting_date)
       );
-      let restoreId: string | null = localStorage.getItem(selectedKey);
+      let restoreId: string | null = localStorage.getItem(selectedKey)
+        ?? localStorage.getItem(SELECTED_MEETING_STORAGE_V1);
       if (!restoreId) {
         try {
           const meta = await loadAppMeta(space);
@@ -1810,19 +2605,40 @@ export default function App() {
     const space = getSessionNamespace(auth);
     try {
       localStorage.setItem(`${MEETINGS_SNAPSHOT_PREFIX}${space}`, JSON.stringify(meetings));
+      localStorage.setItem(MEETINGS_STORAGE_V1, JSON.stringify(meetings));
     } catch (error) {
       console.error('Snapshot rapat gagal disimpan ke localStorage:', error);
     }
     void saveMeetingsToIndexedDB(space, meetings)
       .catch((error) => console.error('Sinkronisasi rapat ke IndexedDB gagal:', error));
+
+    const previousSnapshot = syncSnapshotRef.current;
+    const nextSnapshot = new Map<string, string>();
+    for (const meeting of meetings) {
+      const signature = JSON.stringify(meeting);
+      nextSnapshot.set(meeting.id, signature);
+      if (previousSnapshot.get(meeting.id) !== signature) {
+        enqueueMeetingSync(auth.hash, meeting);
+      }
+    }
+    for (const meetingId of previousSnapshot.keys()) {
+      if (!nextSnapshot.has(meetingId)) enqueueMeetingDelete(auth.hash, meetingId);
+    }
+    syncSnapshotRef.current = nextSnapshot;
+    void flushSyncQueue().then(() => setSyncQueueCount(getSyncQueueLength()));
   }, [auth, meetings, meetingsLoaded]);
 
   useEffect(() => {
     if (!auth) return;
     const space = getSessionNamespace(auth);
     const selectedKey = `${SELECTED_MEETING_PREFIX}${space}`;
-    if (selectedMeetingId) localStorage.setItem(selectedKey, selectedMeetingId);
-    else localStorage.removeItem(selectedKey);
+    if (selectedMeetingId) {
+      localStorage.setItem(selectedKey, selectedMeetingId);
+      localStorage.setItem(SELECTED_MEETING_STORAGE_V1, selectedMeetingId);
+    } else {
+      localStorage.removeItem(selectedKey);
+      localStorage.removeItem(SELECTED_MEETING_STORAGE_V1);
+    }
     void saveAppMeta({ key: space, selectedMeetingId, updatedAt: Date.now() })
       .catch((error) => console.error('Sesi aktif gagal disimpan:', error));
   }, [auth, selectedMeetingId]);
@@ -1835,8 +2651,8 @@ export default function App() {
     }
     const stored = localStorage.getItem(getApiKeyStorageKey(auth))
       ?? localStorage.getItem(LEGACY_GEMINI_API_KEY_STORAGE)
-      ?? '';
-    setGeminiApiKey(stored);
+      ?? ENV_GEMINI_API_KEY;
+    setGeminiApiKey(stored.trim());
     setApiKeyDraft('');
   }, [auth]);
 
@@ -1900,7 +2716,9 @@ export default function App() {
     if (!auth || !selectedMeetingId) return undefined;
     const load = async () => {
       try {
-        const blob = await getMeetingAudio(getSessionNamespace(auth), selectedMeetingId);
+        const namespace = getSessionNamespace(auth);
+        const blob = await getMeetingAudio(namespace, selectedMeetingId)
+          ?? await loadRecordingArchive(namespace, selectedMeetingId);
         if (!active || !blob) return;
         objectUrl = URL.createObjectURL(blob);
         setAudioUrl(objectUrl);
@@ -1962,6 +2780,155 @@ export default function App() {
       console.error('Gagal memverifikasi token akses:', error);
       setLoginMessage('Token tidak dapat diverifikasi. Periksa dukungan Web Crypto browser.');
     }
+  };
+
+  // Login Admin/Host via Supabase Auth. Sesi direduksi menjadi hash namespace
+  // lokal agar RLS Supabase tetap mengisolasi data per akun.
+  const handleEmailLogin = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (lockedUntil > Date.now()) return;
+    const email = emailDraft.trim().toLowerCase();
+    if (!email || !passwordDraft.trim()) {
+      setLoginMessage('Email dan sandi wajib diisi.');
+      return;
+    }
+    if (!isSupabaseConfigured || !supabase) {
+      setLoginMessage('Login email memerlukan Supabase Auth. Isi VITE_SUPABASE_URL dan VITE_SUPABASE_PUBLISHABLE_KEY lalu build ulang.');
+      return;
+    }
+    setEmailLoading(true);
+    setLoginMessage('');
+    setAuthNotice('');
+    try {
+      const { data, error } = await supabase.auth.signInWithPassword({ email, password: passwordDraft });
+      if (error || !data?.user) throw new Error(error?.message ?? 'Email atau sandi tidak valid.');
+      const hash = await hashTokenSHA256('abba-email:' + email);
+      const existing = registry.find((record) => record.hash === hash);
+      const record: TokenRecord = existing ?? {
+        id: crypto.randomUUID(),
+        hash,
+        label: email.toUpperCase(),
+        role: 'MASTER',
+        expiresAt: null,
+        active: true
+      };
+      if (!existing) saveRegistry([...registry, record]);
+      const session: AuthSession = { id: record.id, hash: record.hash, role: record.role, expiresAt: record.expiresAt };
+      localStorage.setItem(AUTH_SESSION_STORAGE, JSON.stringify(session));
+      setPasswordDraft('');
+      setAuth(session);
+    } catch (error) {
+      console.error('Login email Supabase gagal:', error);
+      setLoginMessage(error instanceof Error ? error.message : 'Email atau sandi tidak valid.');
+    } finally {
+      setEmailLoading(false);
+    }
+  };
+
+  const handlePasswordReset = async () => {
+    const email = emailDraft.trim().toLowerCase();
+    setLoginMessage('');
+    if (!email) {
+      setAuthNotice('Isi kolom email terlebih dahulu, lalu kirim tautan reset.');
+      return;
+    }
+    if (!isSupabaseConfigured || !supabase) {
+      setAuthNotice('Reset sandi memerlukan Supabase Auth (VITE_SUPABASE_URL & VITE_SUPABASE_PUBLISHABLE_KEY).');
+      return;
+    }
+    try {
+      const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo: window.location.origin });
+      if (error) throw error;
+      setAuthNotice('Tautan reset sandi dikirim ke ' + email + '. Periksa kotak masuk dan folder spam.');
+    } catch (error) {
+      console.error('Pengiriman tautan reset sandi gagal:', error);
+      setAuthNotice(error instanceof Error ? error.message : 'Tautan reset sandi gagal dikirim.');
+    }
+  };
+
+  const createRecoveryKey = async () => {
+    try {
+      const key = generateRecoveryKey();
+      localStorage.setItem(RECOVERY_KEY_STORAGE, await hashTokenSHA256(key));
+      setRecoveryKeyPreview(key);
+      pushToast('Master Recovery Key baru dibuat. Simpan sekarang — hanya hash yang tersimpan.', 'success');
+    } catch (error) {
+      console.error('Master Recovery Key gagal dibuat:', error);
+      pushToast('Master Recovery Key gagal dibuat.', 'error');
+    }
+  };
+
+  // Pemulihan darurat: Recovery Key mengembalikan akses ke akun Master aktif.
+  const handleRecoveryLogin = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setLoginMessage('');
+    const stored = localStorage.getItem(RECOVERY_KEY_STORAGE);
+    if (!stored) {
+      setLoginMessage('Master Recovery Key belum dibuat. Masuk dengan token, lalu buat di Pengaturan.');
+      return;
+    }
+    if (!recoveryDraft.trim()) {
+      setLoginMessage('Masukkan Master Recovery Key.');
+      return;
+    }
+    try {
+      const hash = await hashTokenSHA256(recoveryDraft.trim());
+      if (hash !== stored) {
+        setLoginMessage('Master Recovery Key tidak valid.');
+        return;
+      }
+      const master = registry.find((record) => record.role === 'MASTER' && record.active)
+        ?? registry.find((record) => record.role === 'MASTER');
+      if (!master) {
+        setLoginMessage('Tidak ada akun Master yang dapat dipulihkan.');
+        return;
+      }
+      const session: AuthSession = { id: master.id, hash: master.hash, role: master.role, expiresAt: master.expiresAt };
+      localStorage.setItem(AUTH_SESSION_STORAGE, JSON.stringify(session));
+      setRecoveryDraft('');
+      setRecoveryKeyPreview('');
+      setAuth(session);
+    } catch (error) {
+      console.error('Pemulihan Master Recovery Key gagal:', error);
+      setLoginMessage('Master Recovery Key tidak dapat diverifikasi.');
+    }
+  };
+
+  const handleViewerLogin = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const code = normalizeViewerCode(viewerCodeInput);
+    if (!VIEWER_CODE_PATTERN.test(code)) {
+      setViewerError('Kode viewer harus 6–8 karakter alfanumerik.');
+      return;
+    }
+    setViewerLoading(true);
+    setViewerError('');
+    try {
+      const meeting = await fetchMeetingByViewerCode(code);
+      if (!meeting) {
+        setViewerError(t('viewerInvalid'));
+        return;
+      }
+      setViewerMeeting(meeting);
+      localStorage.setItem(VIEWER_SESSION_STORAGE, JSON.stringify(meeting));
+      setViewerCodeInput('');
+    } catch (error) {
+      console.error('Mode viewer gagal dibuka:', error);
+      setViewerError('Mode viewer tidak dapat dibuka. Coba lagi.');
+    } finally {
+      setViewerLoading(false);
+    }
+  };
+
+  const exitViewerMode = () => {
+    setViewerMeeting(null);
+    setViewerError('');
+    localStorage.removeItem(VIEWER_SESSION_STORAGE);
+  };
+
+  const ensureViewerCode = () => {
+    if (!selectedMeeting || selectedMeeting.viewer_code) return;
+    updateMeeting(selectedMeeting.id, { viewer_code: createViewerCode() });
   };
 
   const logout = (message = '') => {
@@ -2093,9 +3060,9 @@ export default function App() {
     if (!auth) return;
     localStorage.removeItem(getApiKeyStorageKey(auth));
     localStorage.removeItem(LEGACY_GEMINI_API_KEY_STORAGE);
-    setGeminiApiKey('');
+    setGeminiApiKey(ENV_GEMINI_API_KEY);
     setApiKeyDraft('');
-    pushToast(t('keyInactive'), 'info');
+    pushToast(ENV_GEMINI_API_KEY ? t('keyActive') : t('keyInactive'), 'info');
   };
 
   const openCreateMeetingModal = () => {
@@ -2119,6 +3086,7 @@ export default function App() {
       executive_summary: '',
       key_points: [],
       action_items: [],
+      viewer_code: createViewerCode(),
       speakers: []
     };
     setMeetings((previous) => [meeting, ...previous]);
@@ -2150,11 +3118,43 @@ export default function App() {
     updateMeeting(selectedMeeting.id, { action_items: nextItems });
   };
 
-  const persistTranscript = (nextSegments: TranscriptSegment[]) => {
+  // Urutan kunci Gemini: Pengaturan lokal -> state -> env build.
+  const getGeminiKey = useCallback((): string => {
+    const stored = auth ? (localStorage.getItem(getApiKeyStorageKey(auth)) ?? '').trim() : '';
+    return stored || geminiApiKey.trim() || ENV_GEMINI_API_KEY;
+  }, [auth, geminiApiKey]);
+
+  const ensureGeminiKey = useCallback((action: string): string | null => {
+    const key = getGeminiKey();
+    if (key) return key;
+    console.warn(`[ABBA] ${action} dibatalkan: Gemini API Key belum tersedia.`);
+    pushToast('Gemini API Key belum tersedia. Panel Pengaturan dibuka — tempel kunci pada Gemini API Key lalu simpan.', 'warning');
+    setShowSettingsModal(true);
+    return null;
+  }, [getGeminiKey, pushToast]);
+
+  const reportAIError = useCallback((context: string, error: unknown) => {
+    console.error(`[ABBA] ${context} gagal:`, error);
+    if (error instanceof GeminiKeyMissingError || /kunci gemini/i.test(error instanceof Error ? error.message : '')) {
+      pushToast(GEMINI_KEY_MISSING_MESSAGE, 'warning');
+      setShowSettingsModal(true);
+      return;
+    }
+    pushToast(describeGeminiError(error), 'error');
+  }, [pushToast]);
+
+  const persistTranscript = (nextSegments: TranscriptSegment[], meetingId: string | null = selectedMeetingId) => {
     setSegments(nextSegments);
     const text = segmentsToTranscript(nextSegments);
     setTranscriptDraft(text);
-    if (selectedMeetingId) updateMeeting(selectedMeetingId, { transcript: text });
+    if (!meetingId) return;
+    updateMeeting(meetingId, { transcript: text });
+    // Tampilkan segera, lalu dorong ke antrean Supabase + cadangan lokal.
+    const current = meetingsRef.current.find((meeting) => meeting.id === meetingId);
+    if (auth && current) {
+      enqueueMeetingSync(auth.hash, { ...current, transcript: text });
+      void flushSyncQueue().then(() => setSyncQueueCount(getSyncQueueLength()));
+    }
   };
 
   const saveCorrection = () => {
@@ -2176,18 +3176,38 @@ export default function App() {
     setCorrectionDraft('');
   };
 
+  // AnalyserNode -> 20 batang equalizer (requestAnimationFrame, tanpa re-render React).
   const startMeter = (stream: MediaStream) => {
     if (analyserFrameRef.current !== null) window.cancelAnimationFrame(analyserFrameRef.current);
     try {
       const context = new AudioContext();
       audioContextRef.current = context;
+      if (context.state === 'suspended') void context.resume().catch(() => undefined);
       const source = context.createMediaStreamSource(stream);
       const analyser = context.createAnalyser();
-      analyser.fftSize = 256;
+      analyser.fftSize = 1024;
+      analyser.smoothingTimeConstant = 0.75;
       source.connect(analyser);
       const data = new Uint8Array(analyser.frequencyBinCount);
+      const levels = new Array<number>(SPECTRUM_BAR_COUNT).fill(0);
       const tick = () => {
         analyser.getByteFrequencyData(data);
+        const bars = spectrumRef.current?.children;
+        const binCount = data.length;
+        // Fokuskan rentang suara manusia (kira-kira 60 Hz - 8 kHz) ke 20 batang.
+        const usable = Math.max(SPECTRUM_BAR_COUNT, Math.floor(binCount * 0.62));
+        const step = usable / SPECTRUM_BAR_COUNT;
+        for (let index = 0; index < SPECTRUM_BAR_COUNT; index += 1) {
+          const start = Math.floor(index * step);
+          const end = Math.max(start + 1, Math.floor((index + 1) * step));
+          let sum = 0;
+          for (let bin = start; bin < end && bin < binCount; bin += 1) sum += data[bin];
+          const average = sum / Math.max(1, end - start) / 255;
+          const target = Math.min(1, Math.pow(average, 0.75) * 1.45);
+          levels[index] = Math.max(target, levels[index] * 0.82);
+          const bar = bars?.[index] as HTMLElement | undefined;
+          if (bar) bar.style.transform = 'scaleY(' + Math.max(0.06, levels[index]).toFixed(3) + ')';
+        }
         analyserFrameRef.current = window.requestAnimationFrame(tick);
       };
       analyserFrameRef.current = window.requestAnimationFrame(tick);
@@ -2201,84 +3221,425 @@ export default function App() {
       window.cancelAnimationFrame(analyserFrameRef.current);
       analyserFrameRef.current = null;
     }
-    void audioContextRef.current?.close().catch(() => undefined);
+    // Kembalikan batang ke posisi istirahat supaya tidak terlihat "membeku" aktif.
+    const bars = spectrumRef.current?.children;
+    if (bars) {
+      for (const bar of Array.from(bars)) (bar as HTMLElement).style.transform = 'scaleY(0.08)';
+    }
+    const context = audioContextRef.current;
     audioContextRef.current = null;
+    if (context) void context.close().catch(() => undefined);
   };
 
-  const exportSessionFiles = async (meeting: Meeting, audioBlob: Blob | null) => {
-    const base = `ABBA_${sanitizeFileName(meeting.title)}_${fileStamp()}`;
-    const files: { name: string; data: Blob | string }[] = [];
-    if (audioBlob) files.push({ name: `${base}.webm`, data: audioBlob });
-    files.push({
-      name: `${base}.abba.json`,
-      data: JSON.stringify({
-        format: 'abba-meeting-session',
-        version: 1,
-        exported_at: new Date().toISOString(),
-        meeting
-      }, null, 2)
-    });
-
-    let writtenToFolder = false;
-    let folderName = '';
+  // Tulis ke folder PC terpilih bila browser mendukung; jika tidak (HP/Android/iOS
+  // atau browser tanpa File System Access API) otomatis unduh ke Downloads.
+  const saveSessionFiles = async (files: { name: string; data: Blob | string }[]): Promise<string | null> => {
     const folderHandle = outputFolderRef.current;
-    if (folderHandle) {
+    if (folderHandle && isDirectoryPickerSupported()) {
       try {
         if (await ensureDirectoryPermission(folderHandle)) {
-          for (const file of files) {
-            await writeFileToDirectory(folderHandle, file.name, file.data);
-          }
-          writtenToFolder = true;
-          folderName = folderHandle.name;
+          for (const file of files) await writeFileToDirectory(folderHandle, file.name, file.data);
+          return folderHandle.name;
         }
       } catch (error) {
-        console.error('Penulisan ke folder output gagal:', error);
+        console.error('Penulisan ke folder output gagal, beralih ke unduhan:', error);
       }
     }
-    if (!writtenToFolder) {
-      for (const file of files) downloadBlobFile(file.data, file.name);
+    for (const file of files) {
+      try {
+        downloadBlobFile(file.data, file.name);
+      } catch (error) {
+        console.error('Unduhan file gagal:', error);
+      }
     }
+    return null;
+  };
 
-    const entries: OutputHistoryEntry[] = files.map((file) => ({
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      fileName: file.name,
-      time: new Date().toLocaleTimeString(language === 'id' ? 'id-ID' : 'en-US'),
-      size: formatFileSize(typeof file.data === 'string'
-        ? new Blob([file.data]).size
-        : file.data.size)
-    }));
-    setOutputHistory((previous) => [...entries, ...previous].slice(0, 40));
-    pushToast(writtenToFolder
-      ? `${t('folderSelected')} ${folderName}`
-      : t('downloadStarted'), 'success');
+  // Auto-save senyap: menulis ke folder terpilih HANYA bila izin readwrite sudah
+  // pernah diberikan. Tidak pernah meminta izin dan tidak pernah memicu dialog Save As.
+  const saveRecordingSilently = async (
+    fileName: string,
+    blob: Blob,
+    sidecarJson?: string
+  ): Promise<string | null> => {
+    const handle = outputFolderRef.current;
+    if (!handle || !isDirectoryPickerSupported() || !handle.queryPermission) return null;
+    try {
+      const permission = await handle.queryPermission({ mode: 'readwrite' });
+      if (permission !== 'granted') return null;
+      await writeFileToDirectory(handle, fileName, blob);
+      if (sidecarJson) {
+        const sidecarName = fileName.replace(/\.[^.]+$/, '') + '.abba.json';
+        await writeFileToDirectory(handle, sidecarName, sidecarJson);
+      }
+      return handle.name;
+    } catch (error) {
+      console.error('Auto-save rekaman ke folder gagal:', error);
+      return null;
+    }
   };
 
   const finishRecording = async (chunks: Blob[], space: string, meetingId: string) => {
-    const blob = new Blob(chunks, { type: chunks[0]?.type || 'audio/webm' });
-    if (!blob.size) return;
+    const rawBlob = new Blob(chunks, { type: chunks[0]?.type || 'audio/webm' });
+    if (!rawBlob.size) {
+      pushToast('Rekaman kosong: mikrofon tidak mengirim audio. Periksa izin mikrofon lalu coba lagi.', 'warning');
+      return;
+    }
+    // 1) Konversi ke MP3 mono 32 kbps agar kecil dan dikenali sebagai audio murni.
+    setTranscriptStatus('Mengompres rekaman ke MP3...');
+    let blob = rawBlob;
+    try {
+      const mp3 = await encodeBlobToMp3(rawBlob);
+      if (mp3.size > 0) blob = mp3;
+    } catch (error) {
+      console.error('[ABBA] Konversi MP3 gagal, rekaman asli tetap disimpan:', error);
+    }
+    const extension = getAudioExtensionFromBlob(blob);
+    const fileName = 'rekaman-' + meetingId + '-' + fileStamp() + '.' + extension;
+    // Simpan ke ref lebih dulu supaya transkripsi tetap bisa berjalan meski
+    // penulisan IndexedDB gagal (mode privat, kuota penuh, WebView ketat).
+    activeAudioBlobRef.current = { meetingId, blob };
     let storedInBrowser = false;
     try {
-      // Pastikan record sesi sudah ada di IndexedDB sebelum blob audio ditempelkan.
       await saveMeetingsToIndexedDB(space, meetingsRef.current);
       storedInBrowser = await storeMeetingAudio(space, meetingId, blob);
     } catch (error) {
-      console.error('Audio rekaman gagal disimpan:', error);
+      console.error('Audio rekaman gagal disimpan di IndexedDB:', error);
     }
-    updateMeeting(meetingId, {
-      audio_file_name: 'rekaman.webm',
-      audio_mime_type: blob.type
-    });
+    // 2) Arsip audio terpisah ('abba_audio_store') agar bertahan setelah refresh.
+    try {
+      await saveRecordingArchive({
+        key: getAudioArchiveKey(space, meetingId),
+        namespace: space,
+        meetingId,
+        fileName,
+        mimeType: blob.type,
+        size: blob.size,
+        savedAt: Date.now(),
+        blob
+      });
+    } catch (error) {
+      console.error('Arsip audio gagal disimpan:', error);
+    }
+    // Autosave senyap + pangkas arsip lama agar kuota tidak menumpuk.
+    void pruneRecordingArchives(space, [
+      meetingId,
+      ...meetingsRef.current
+        .filter((meeting) => meeting.id !== meetingId)
+        .sort((left, right) => Date.parse(right.meeting_date) - Date.parse(left.meeting_date))
+        .slice(0, MAX_STORED_AUDIO_SESSIONS - 1)
+        .map((meeting) => meeting.id)
+    ]);
+    updateMeeting(meetingId, { audio_file_name: fileName, audio_mime_type: blob.type });
     setAudioVersion((version) => version + 1);
     void refreshStorageEstimate();
-    const meeting = meetingsRef.current.find((item) => item.id === meetingId);
-    if (meeting) {
-      await exportSessionFiles({ ...meeting, audio_file_name: 'rekaman.webm', audio_mime_type: blob.type }, blob);
+    // 3) Auto-save senyap ke folder yang izinnya sudah diberikan: tanpa dialog.
+    const recordingMeeting = meetingsRef.current.find((item) => item.id === meetingId);
+    const sidecarJson = JSON.stringify({
+      format: 'abba-meeting-recording',
+      version: 1,
+      meetingId,
+      title: recordingMeeting?.title ?? '',
+      description: recordingMeeting?.description ?? '',
+      meeting_date: recordingMeeting?.meeting_date ?? new Date().toISOString(),
+      status: recordingMeeting?.status ?? 'draft',
+      viewer_code: recordingMeeting?.viewer_code ?? null,
+      transcript: recordingMeeting?.transcript ?? '',
+      executive_summary: recordingMeeting?.executive_summary ?? '',
+      key_points: recordingMeeting?.key_points ?? [],
+      action_items: recordingMeeting?.action_items ?? [],
+      audio_file_name: fileName,
+      audio_mime_type: blob.type,
+      live_caption: (liveFinalRef.current ?? '').trim(),
+      saved_at: new Date().toISOString()
+    }, null, 2);
+    const folderName = await saveRecordingSilently(fileName, blob, sidecarJson);
+    const savedLabel = 'Rekaman .' + extension + ' (' + formatFileSize(blob.size) + ')';
+    if (folderName) {
+      pushToast(savedLabel + ' tersimpan otomatis di folder ' + folderName + ' dan arsip browser.', 'success');
+    } else if (storedInBrowser) {
+      pushToast(savedLabel + ' tersimpan otomatis di arsip browser. Ekspor manual lewat "Ekspor Audio (.mp3)".', 'success');
+    } else {
+      pushToast(t('storageFullToast'), 'warning');
     }
-    if (storedInBrowser) pushToast('Rekaman tersimpan di browser.', 'success');
-    else pushToast(t('storageFullToast'), 'warning');
+
+    // Auto-transkrip setelah rekaman berhenti bila kunci Gemini tersedia.
+    const apiKey = getGeminiKey();
+    if (!apiKey) {
+      const liveText = (liveFinalRef.current ?? '').trim();
+      if (liveSegmentsRef.current.length || liveText) {
+        // Segmen live sudah tersimpan selama rekaman; di sini hanya dipastikan
+        // seluruh hasil final ikut tersimpan permanen tanpa API key.
+        const liveKeys = collectLiveTextKeys(liveSegmentsRef.current);
+        const baseSegments = (recordingBaselineRef.current.length
+          ? recordingBaselineRef.current
+          : transcriptToSegments(meetingsRef.current.find((item) => item.id === meetingId)?.transcript ?? ''))
+          .filter((segment) => !liveKeys.has(segment.text.trim().toLowerCase()));
+        const liveSegments = liveSegmentsRef.current.length
+          ? liveSegmentsRef.current
+          : transcriptToSegments(liveText);
+        const mergedLive = mergeTranscriptSegments(baseSegments, liveSegments);
+        persistTranscript(mergedLive, meetingId);
+        setLiveCaption('');
+        setLiveInterim('');
+        setTranscriptStatus('Transkrip live tersimpan · ' + mergedLive.length + ' segmen. Tambahkan Gemini API Key untuk transkrip akurat.');
+      } else {
+        setTranscriptStatus('Rekaman siap. Isi Gemini API Key di Pengaturan, lalu klik "Sync Audio Akurat".');
+      }
+      return;
+    }
+    setIsSyncingAudio(true);
+    setSyncProgress(0);
+    setTranscriptStatus('Menyiapkan transkrip otomatis...');
+    try {
+      const liveKeys = collectLiveTextKeys(liveSegmentsRef.current);
+      const baseSegments = recordingBaselineRef.current
+        .filter((segment) => !liveKeys.has(segment.text.trim().toLowerCase()));
+      const streamedSegments: TranscriptSegment[] = [];
+      const nextSegments = await transcribeAudioSource(
+        blob,
+        fileName,
+        apiKey,
+        (message, progress) => {
+          if (typeof progress === 'number') setSyncProgress(progress);
+          setTranscriptStatus(message + (typeof progress === 'number' ? ' · ' + progress + '%' : ''));
+        },
+        (chunkSegments) => {
+          streamedSegments.push(...chunkSegments);
+          const mergedSoFar = mergeTranscriptSegments(baseSegments, streamedSegments);
+          setSegments(mergedSoFar);
+          setTranscriptDraft(segmentsToTranscript(mergedSoFar));
+        }
+      );
+      // Teks Live Caption bersifat sementara: hasil Gemini menggantikan seluruh
+      // teks yang muncul selama rekaman, bukan digabung sehingga tidak ganda.
+      const merged = mergeTranscriptSegments(baseSegments, nextSegments);
+      persistTranscript(merged, meetingId);
+      liveSegmentsRef.current = [];
+      liveFinalRef.current = '';
+      recordingBaselineRef.current = [];
+      setLiveCaption('');
+      setLiveInterim('');
+      setSyncProgress(100);
+      setTranscriptStatus('Transkrip otomatis selesai · ' + nextSegments.length + ' segmen');
+      pushToast('Transkrip rekaman selesai (' + nextSegments.length + ' segmen). Lanjutkan dengan "Sintesis Intel".', 'success');
+    } catch (error) {
+      setTranscriptStatus('');
+      reportAIError('Transkripsi otomatis rekaman', error);
+    } finally {
+      setIsSyncingAudio(false);
+    }
+  };
+
+  const stopLiveRecognition = () => {
+    const recognition = recognitionRef.current;
+    recognitionRef.current = null;
+    setLiveInterim('');
+    if (!recognition) return;
+    try {
+      recognition.abort();
+    } catch (error) {
+      console.warn('Penghentian transkrip live gagal:', error);
+    }
+  };
+
+  const recordingElapsedSeconds = () =>
+    (recordingStartedAtRef.current ? Math.max(0, Math.floor((Date.now() - recordingStartedAtRef.current) / 1000)) : 0);
+
+  // Kunci satu kalimat Live Caption menjadi segmen ber-timestamp dan simpan
+  // permanen (localStorage + IndexedDB + antrean Supabase) tanpa API key.
+  const commitLiveSegment = (text: string, startSeconds: number) => {
+    const meetingId = recordingMeetingIdRef.current;
+    const clean = text.trim();
+    if (!meetingId || !clean) return;
+    const last = liveSegmentsRef.current[liveSegmentsRef.current.length - 1];
+    const seconds = Math.max(startSeconds, last ? timestampToSeconds(last.timestamp) : 0);
+    const segment = createTranscriptSegment(clean, formatAudioTimestamp(seconds), 0.92);
+    // Web Speech kadang mengulang hasil final yang sama: jangan tumbuk ganda.
+    if (liveSegmentsRef.current.some((item) => item.text.trim().toLowerCase() === segment.text.toLowerCase())) {
+      return;
+    }
+    liveSegmentsRef.current = [...liveSegmentsRef.current, segment];
+    persistTranscript(
+      mergeTranscriptSegments(recordingBaselineRef.current, liveSegmentsRef.current),
+      meetingId
+    );
+  };
+
+  const startLiveRecognition = () => {
+    if (!liveCaptionEnabledRef.current) return;
+    // Web Speech API meminta izin mikrofonnya sendiri. Jalankan hanya setelah
+    // izin benar-benar 'granted' oleh satu getUserMedia sesi ini (tanpa dialog baru).
+    if (micPermissionRef.current !== 'granted') {
+      setLiveSpeechNotice('Live Caption menunggu izin mikrofon. Transkrip Gemini tetap dibuat otomatis dari rekaman setelah stop.');
+      return;
+    }
+    const Constructor = (window as WindowWithRecognition).SpeechRecognition
+      ?? (window as WindowWithRecognition).webkitSpeechRecognition;
+    if (!Constructor) return;
+    try {
+      recognitionRef.current?.abort();
+    } catch {
+      // abaikan penghentian instance lama
+    }
+    liveFinalRef.current = '';
+    liveUtteranceStartRef.current = null;
+    setLiveCaption('');
+    setLiveInterim('');
+    setLiveSpeechNotice('');
+    const recognition = new Constructor();
+    recognition.lang = 'id-ID';
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 1;
+    recognition.onresult = (event) => {
+      let interim = '';
+      let finalText = '';
+      for (let index = event.resultIndex; index < event.results.length; index += 1) {
+        const result = event.results[index];
+        const text = result?.[0]?.transcript ?? '';
+        if (result?.isFinal) finalText += ' ' + text;
+        else interim += text;
+      }
+      if (interim.trim() && liveUtteranceStartRef.current === null) {
+        liveUtteranceStartRef.current = recordingElapsedSeconds();
+      }
+      if (finalText.trim()) {
+        const startedAt = liveUtteranceStartRef.current ?? recordingElapsedSeconds();
+        liveUtteranceStartRef.current = null;
+        const clean = finalText.trim();
+        liveFinalRef.current = `${liveFinalRef.current} ${clean}`.trim();
+        // Jeda kalimat terdeteksi: teks interim terkunci menjadi segmen bertimestamp.
+        commitLiveSegment(clean, startedAt);
+      }
+      setLiveCaption(liveFinalRef.current);
+      setLiveInterim(interim.trim());
+    };
+    recognition.onerror = (event) => {
+      const error = event.error;
+      if (error === 'no-speech' || error === 'aborted') return;
+      if (error === 'not-allowed' || error === 'service-not-allowed') {
+        // Jangan pernah mengulang: setiap pengulangan dapat memunculkan dialog izin.
+        recognitionRef.current = null;
+        setLiveCaptionEnabled(false);
+        setLiveSpeechNotice('Izin mikrofon untuk Live Caption ditolak. Transkrip akurat tetap dibuat dari rekaman Gemini setelah stop.');
+        return;
+      }
+      console.warn('Transkrip live Web Speech API:', error);
+    };
+    recognition.onend = () => {
+      if (recognitionRef.current !== recognition) return;
+      // Satu sesi per rekaman — tanpa auto-restart loop.
+      recognitionRef.current = null;
+      setLiveInterim('');
+    };
+    recognitionRef.current = recognition;
+    try {
+      recognition.start();
+    } catch (error) {
+      console.warn('Transkrip live tidak dapat dimulai:', error);
+      recognitionRef.current = null;
+      setLiveSpeechNotice('Live Caption tidak dapat dimulai di browser ini. Transkrip akurat tetap dibuat dari rekaman setelah stop.');
+    }
+  };
+
+  const stopLiveFallback = () => {
+    liveFallbackActiveRef.current = false;
+    liveFallbackBusyRef.current = false;
+    if (liveFallbackTimerRef.current !== null) {
+      window.clearTimeout(liveFallbackTimerRef.current);
+      liveFallbackTimerRef.current = null;
+    }
+  };
+
+  // Satu potongan audio mandiri (10 detik) yang bisa dikirim ke Gemini tanpa
+  // menunggu rekaman selesai — dipakai saat Web Speech tidak tersedia.
+  const captureLiveChunk = (stream: MediaStream, durationMs: number): Promise<Blob | null> => new Promise((resolve) => {
+    try {
+      const mimeType = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']
+        .find((candidate) => MediaRecorder.isTypeSupported(candidate));
+      const recorder = new MediaRecorder(stream, {
+        ...(mimeType ? { mimeType } : {}),
+        audioBitsPerSecond: AUDIO_BITRATE_BPS
+      });
+      const chunks: Blob[] = [];
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolve(chunks.length ? new Blob(chunks, { type: recorder.mimeType || 'audio/webm' }) : null);
+      };
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) chunks.push(event.data);
+      };
+      recorder.onstop = finish;
+      recorder.start();
+      window.setTimeout(() => {
+        try {
+          if (recorder.state !== 'inactive') recorder.stop();
+          else finish();
+        } catch (error) {
+          console.warn('Potongan audio live tidak dapat dihentikan:', error);
+          finish();
+        }
+      }, durationMs);
+    } catch (error) {
+      console.warn('Fallback transkrip live tidak tersedia:', error);
+      resolve(null);
+    }
+  });
+
+  // Fallback hybrid: bila Web Speech tidak menghasilkan teks, potongan audio
+  // dikirim ke Gemini tiap 10 detik sehingga transkrip tetap mengalir live.
+  const runLiveFallback = async (stream: MediaStream, meetingId: string) => {
+    const apiKey = getGeminiKey();
+    if (!apiKey) {
+      setLiveSpeechNotice('Live Caption tidak tersedia di browser ini. Transkrip akurat dibuat dari rekaman setelah stop.');
+      return;
+    }
+    liveFallbackActiveRef.current = true;
+    setLiveSpeechNotice('Live Caption memakai Gemini (potongan 10 detik).');
+    while (liveFallbackActiveRef.current && recordingMeetingIdRef.current === meetingId) {
+      const startedAt = recordingElapsedSeconds();
+      const chunk = await captureLiveChunk(stream, LIVE_FALLBACK_CHUNK_MS);
+      if (!liveFallbackActiveRef.current) break;
+      if (!chunk || chunk.size < 2000) continue;
+      if (liveFallbackBusyRef.current) continue;
+      liveFallbackBusyRef.current = true;
+      try {
+        const segments = await transcribeInlineAudio(
+          apiKey,
+          await readBlobAsBase64(chunk, 'live-' + meetingId + '-' + startedAt + '.webm'),
+          chunk.type || 'audio/webm',
+          startedAt
+        );
+        if (!liveFallbackActiveRef.current || !segments.length) continue;
+        const known = new Set(liveSegmentsRef.current.map((segment) => segment.text.trim().toLowerCase()));
+        const fresh = segments.filter((segment) =>
+          segment.text.trim() && !known.has(segment.text.trim().toLowerCase()));
+        if (!fresh.length) continue;
+        liveSegmentsRef.current = [...liveSegmentsRef.current, ...fresh];
+        liveFinalRef.current = liveSegmentsRef.current.map((segment) => segment.text).join(' ').trim();
+        setLiveCaption(liveFinalRef.current);
+        persistTranscript(
+          mergeTranscriptSegments(recordingBaselineRef.current, liveSegmentsRef.current),
+          meetingId
+        );
+      } catch (error) {
+        console.warn('[ABBA] Potongan transkrip live Gemini gagal:', error);
+        if (error instanceof GeminiHttpError && (error.status === 401 || error.status === 403 || error.status === 429)) {
+          liveFallbackActiveRef.current = false;
+          break;
+        }
+      } finally {
+        liveFallbackBusyRef.current = false;
+      }
+    }
   };
 
   const stopRecording = () => {
+    stopLiveFallback();
+    stopLiveRecognition();
     mediaRecorderRef.current?.stop();
     mediaRecorderRef.current = null;
     mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
@@ -2297,10 +3658,29 @@ export default function App() {
       setRecordingError('Browser ini tidak mendukung perekaman audio.');
       return;
     }
+    // Klik ganda / sesi ganda tidak boleh meminta izin mikrofon dua kali.
+    if (recordingStartingRef.current || isRecording) return;
+    recordingStartingRef.current = true;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const currentStream = mediaStreamRef.current;
+      const reusableStream = currentStream && currentStream.getAudioTracks().some((track) => track.readyState === 'live')
+        ? currentStream
+        : null;
+      // Satu-satunya pemanggilan getUserMedia per sesi rekaman.
+      const stream = reusableStream ?? await navigator.mediaDevices.getUserMedia({ audio: true });
+      micPermissionRef.current = 'granted';
+      setMicPermission('granted');
       const space = getSessionNamespace(auth);
       const meetingId = selectedMeeting.id;
+      // Snapshot transkrip sebelum rekaman: hasil Gemini nanti menggantikan
+      // seluruh teks live, bukan menambah di atasnya.
+      recordingBaselineRef.current = segments;
+      liveSegmentsRef.current = [];
+      liveFinalRef.current = '';
+      liveUtteranceStartRef.current = null;
+      recordingMeetingIdRef.current = meetingId;
+      recordingStartedAtRef.current = Date.now();
+      setAuditFindings([]);
       const mimeType = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']
         .find((candidate) => MediaRecorder.isTypeSupported(candidate));
       const recorder = new MediaRecorder(stream, {
@@ -2323,29 +3703,56 @@ export default function App() {
       setRecordingSeconds(0);
       setIsRecording(true);
       startMeter(stream);
+      startLiveRecognition();
+      // Watchdog hybrid: bila tidak ada teks live dalam 10 detik pertama
+      // (WebView tanpa SpeechRecognition atau hening), potongan audio dikirim
+      // ke Gemini agar transkrip tetap mengalir.
+      stopLiveFallback();
+      liveFallbackTimerRef.current = window.setTimeout(() => {
+        liveFallbackTimerRef.current = null;
+        if (recordingMeetingIdRef.current !== meetingId) return;
+        if (liveFinalRef.current.trim()) return;
+        // Pengguna yang mematikan Live Caption tidak boleh dipaksa memakai Gemini.
+        if (LIVE_SPEECH_SUPPORTED && !liveCaptionEnabledRef.current) return;
+        void runLiveFallback(stream, meetingId);
+      }, LIVE_FALLBACK_DELAY_MS);
       recordingIntervalRef.current = window.setInterval(
         () => setRecordingSeconds((seconds) => seconds + 1),
         1000
       );
     } catch (error) {
       console.error('Perekaman gagal dimulai:', error);
+      if (error instanceof DOMException && (error.name === 'NotAllowedError' || error.name === 'SecurityError')) {
+        micPermissionRef.current = 'denied';
+        setMicPermission('denied');
+      }
       setRecordingError(error instanceof Error ? error.message : 'Mikrofon tidak dapat diakses.');
+    } finally {
+      recordingStartingRef.current = false;
     }
   };
 
   const transcribeInlineAudio = async (
+    apiKey: string,
     base64: string,
     mimeType: string,
-    offsetSeconds = 0
+    offsetSeconds = 0,
+    onStatus?: TranscriptStatusHandler,
+    signal?: AbortSignal
   ): Promise<TranscriptSegment[]> => {
-    const response = await callGeminiV1Beta(geminiApiKey, [
+    throwIfAborted(signal);
+    const response = await callGeminiV1Beta(apiKey, [
       {
         text: 'Transkripsikan rekaman rapat berikut dalam bahasa aslinya. Balas hanya JSON: '
-          + '{"segments":[{"timestamp":"00:00","text":"...","confidence":0.95}]}. '
+          + '{"segments":[{"timestamp":"MM:SS","text":"...","confidence":0.95}]}. '
           + 'Pecah per kalimat/paragraf pembicara, timestamp format MM:SS.'
       },
       { inlineData: { mimeType, data: base64 } }
-    ]);
+    ], {
+      json: true,
+      onStatus: (message) => onStatus?.(message),
+      ...(signal ? { signal } : {})
+    });
     const parsed = parseJsonObject(response);
     const parsedSegments = parsed.segments;
     if (!Array.isArray(parsedSegments)) {
@@ -2366,65 +3773,274 @@ export default function App() {
       .filter((segment): segment is TranscriptSegment => segment !== null);
   };
 
-  const transcribeAudioFile = async (file: File): Promise<TranscriptSegment[]> => {
-    if (!geminiApiKey) throw new Error('Kunci Gemini belum diatur untuk transkripsi audio.');
-    if (file.size <= LARGE_AUDIO_THRESHOLD && file.size <= MAX_GEMINI_INLINE_FILE_SIZE) {
-      return transcribeInlineAudio(await readFileAsBase64(file), getInlineMimeType(file));
-    }
-    // Rekaman besar dipecah menjadi potongan WAV mono 12 kHz agar tetap di bawah batas inline Gemini.
-    const context = new AudioContext({ sampleRate: AUDIO_SAMPLE_RATE });
+  const transcribeAudioSource = async (
+    source: Blob,
+    fileName: string,
+    apiKey: string,
+    onStatus?: TranscriptStatusHandler,
+    onSegments?: (segments: TranscriptSegment[]) => void,
+    signal?: AbortSignal
+  ): Promise<TranscriptSegment[]> => {
+    if (!apiKey) throw new GeminiKeyMissingError();
+    throwIfAborted(signal);
+    const inlineLimit = Math.min(LARGE_AUDIO_THRESHOLD, MAX_GEMINI_INLINE_FILE_SIZE);
+    const sourceFile = source instanceof File ? source : new File([source], fileName, { type: source.type });
+
+    let readingProgress = 0;
+    onStatus?.('Membaca & memvalidasi berkas audio...', 0);
+    const readingTimer = window.setInterval(() => {
+      readingProgress = Math.min(15, readingProgress + 1);
+      onStatus?.('Membaca & memvalidasi berkas audio...', readingProgress);
+    }, 100);
+    let buffer: AudioBuffer | null = null;
     try {
-      const buffer = await context.decodeAudioData(await file.arrayBuffer());
-      const samples = buffer.getChannelData(0);
-      const segments: TranscriptSegment[] = [];
-      for (let start = 0; start < buffer.duration; start += AUDIO_CHUNK_STEP_SECONDS) {
-        const chunkLength = Math.min(AUDIO_CHUNK_SECONDS, buffer.duration - start);
-        const sampleOffset = Math.floor(start * buffer.sampleRate);
-        const chunkSamples = Math.min(Math.ceil(chunkLength * buffer.sampleRate), samples.length - sampleOffset);
-        if (chunkSamples <= 0) break;
-        const chunkBuffer = context.createBuffer(1, chunkSamples, buffer.sampleRate);
-        chunkBuffer.copyToChannel(samples.slice(sampleOffset, sampleOffset + chunkSamples), 0);
-        const base64 = await readBlobAsBase64(
-          encodeMonoPcmWav(chunkBuffer),
-          `${file.name}-${Math.round(start)}.wav`
-        );
-        segments.push(...await transcribeInlineAudio(base64, 'audio/wav', start));
-        await wait(400);
-      }
-      return segments;
+      buffer = await decodeAudioBlob(source);
     } catch (error) {
-      console.error('Audio besar gagal dipecah, mencoba mengirim langsung:', error);
-      if (file.size > MAX_GEMINI_INLINE_FILE_SIZE) throw new Error(GEMINI_FILE_SIZE_WARNING);
-      return transcribeInlineAudio(await readFileAsBase64(file), getInlineMimeType(file));
+      console.warn('[ABBA] Audio tidak dapat didekode di browser, file asli akan dikirim:', fileName, error);
     } finally {
-      void context.close();
+      window.clearInterval(readingTimer);
     }
+    throwIfAborted(signal);
+    onStatus?.('Membaca & memvalidasi berkas audio...', 15);
+    await wait(50);
+
+    if (isGeminiNativeAudioFile(sourceFile) && source.size <= inlineLimit) {
+      onStatus?.('Mengompresi & memecah audio menjadi bagian ringan...', 20);
+      await wait(50);
+      onStatus?.('Mengirim ke Gemini (Bagian 1/1)...', 45);
+      const result = await transcribeInlineAudio(
+        apiKey,
+        await readBlobAsBase64(source, fileName),
+        resolveGeminiAudioMimeType(sourceFile),
+        0,
+        onStatus,
+        signal
+      );
+      onSegments?.(result);
+      onStatus?.('Menyimpan transkrip & sinkronisasi ke riwayat rapat...', 95);
+      await wait(50);
+      return result;
+    }
+
+    const sendOriginal = async () => {
+      if (source.size > MAX_GEMINI_INLINE_FILE_SIZE) {
+        throw new Error('Format ' + fileName + ' tidak dapat dikompres di browser dan ukurannya melebihi '
+          + formatFileSize(inlineLimit) + '. Potong rekaman atau ubah ke MP3/WAV lalu unggah ulang.');
+      }
+      onStatus?.('Format tidak dapat didekode, mengirim file asli ke Gemini...', 45);
+      const result = await transcribeInlineAudio(
+        apiKey,
+        await readBlobAsBase64(source, fileName),
+        resolveGeminiAudioMimeType(sourceFile),
+        0,
+        onStatus,
+        signal
+      );
+      onSegments?.(result);
+      onStatus?.('Menyimpan transkrip & sinkronisasi ke riwayat rapat...', 95);
+      await wait(50);
+      return result;
+    };
+
+    if (!buffer) return sendOriginal();
+
+    const normalizedBytes = buffer.length * 2 + 44;
+    if (normalizedBytes <= inlineLimit) {
+      onStatus?.('Mengompresi & memecah audio menjadi bagian ringan...', 15);
+      await wait(50);
+      const wav = encodeMonoPcmWav(buffer);
+      onStatus?.('Mengompresi & memecah audio menjadi bagian ringan...', 30);
+      await wait(50);
+      onStatus?.('Mengirim ke Gemini (Bagian 1/1)...', 45);
+      const result = await transcribeInlineAudio(apiKey, await readBlobAsBase64(wav, fileName + '.wav'), 'audio/wav', 0, onStatus, signal);
+      onSegments?.(result);
+      onStatus?.('Menyimpan transkrip & sinkronisasi ke riwayat rapat...', 95);
+      await wait(50);
+      return result;
+    }
+
+    const memoryBudget = getDecodeMemoryBudgetBytes();
+    if (buffer.length * 4 > memoryBudget) {
+      throw new Error('Rekaman ' + formatAudioTimestamp(buffer.duration)
+        + ' terlalu besar untuk diproses sekaligus di perangkat ini. Potong menjadi 2-3 file berdurasi 45-90 menit, lalu unggah terpisah.');
+    }
+
+    onStatus?.('Mengompresi & memecah audio menjadi bagian ringan...', 15);
+    await wait(50);
+    const samples = buffer.getChannelData(0);
+    const sampleRate = buffer.sampleRate || AUDIO_SAMPLE_RATE;
+    const bytesPerSecond = Math.max(1, sampleRate * 2);
+    const maxChunkSeconds = Math.max(30, Math.floor(MAX_GEMINI_CHUNK_BYTES / bytesPerSecond));
+    const chunkSeconds = Math.min(AUDIO_CHUNK_SECONDS, maxChunkSeconds);
+    const chunkStep = Math.max(10, Math.min(chunkSeconds - AUDIO_CHUNK_OVERLAP_SECONDS, AUDIO_CHUNK_STEP_SECONDS));
+    const totalChunks = Math.max(1, Math.ceil((buffer.duration - AUDIO_CHUNK_OVERLAP_SECONDS) / chunkStep));
+
+    onStatus?.('Mengompresi & memecah audio menjadi bagian ringan...', 30);
+    await wait(50);
+
+    const segments: TranscriptSegment[] = [];
+    const failedChunks: number[] = [];
+    let processedUntil = 0;
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+      throwIfAborted(signal);
+      if (processedUntil >= buffer.duration) break;
+      const start = chunkIndex * chunkStep;
+      const chunkLength = Math.min(chunkSeconds, buffer.duration - start);
+      const sampleOffset = Math.floor(start * sampleRate);
+      const chunkSamples = Math.min(Math.ceil(chunkLength * sampleRate), samples.length - sampleOffset);
+      if (chunkSamples <= 0) break;
+      const chunkView = samples.subarray(sampleOffset, sampleOffset + chunkSamples);
+
+      const startProgress = 30 + Math.round((chunkIndex / totalChunks) * 65);
+      onStatus?.('Mengirim & mentranskrip ke Gemini (Bagian ' + (chunkIndex + 1) + '/' + totalChunks + ')...', startProgress);
+      await wait(50);
+      try {
+        const chunkBlob = encodeMonoPcmWavFromSamples(chunkView, sampleRate);
+        await wait(50);
+        const chunkSegments = await transcribeInlineAudio(
+          apiKey,
+          await readBlobAsBase64(chunkBlob, fileName + '-bagian-' + (chunkIndex + 1) + '.wav'),
+          'audio/wav',
+          start,
+          onStatus,
+          signal
+        );
+        segments.push(...chunkSegments);
+        onSegments?.(chunkSegments);
+        const completedProgress = 30 + Math.round(((chunkIndex + 1) / totalChunks) * 65);
+        onStatus?.('Mengirim & mentranskrip ke Gemini (Bagian ' + (chunkIndex + 1) + '/' + totalChunks + ')...', completedProgress);
+      } catch (error) {
+        if (isAbortError(error)) throw createAbortError();
+        console.error('[ABBA] Transkrip bagian ' + (chunkIndex + 1) + '/' + totalChunks + ' gagal:', error);
+        failedChunks.push(chunkIndex + 1);
+        if (error instanceof GeminiHttpError && (error.status === 401 || error.status === 403 || error.status === 429)) {
+          throw error;
+        }
+      }
+      processedUntil = start + chunkLength;
+      await wait(50);
+    }
+
+    onStatus?.('Menyimpan transkrip & sinkronisasi ke riwayat rapat...', 95);
+    await wait(50);
+    if (!segments.length) {
+      throw new Error(failedChunks.length
+        ? 'Transkripsi gagal pada ' + failedChunks.length + ' bagian audio. Periksa koneksi lalu coba lagi.'
+        : 'Transkripsi tidak menghasilkan teks. Pastikan audio berisi suara yang jelas.');
+    }
+    if (failedChunks.length) {
+      console.warn('[ABBA] Bagian audio yang gagal ditranskrip:', failedChunks.join(', '));
+    }
+    return segments.sort((left, right) => timestampToSeconds(left.timestamp) - timestampToSeconds(right.timestamp));
   };
 
   const syncAudioTranscript = async () => {
     if (!selectedMeeting || !auth) return;
+    const meetingId = selectedMeeting.id;
+    const apiKey = ensureGeminiKey('Transkripsi audio');
+    if (!apiKey) return;
     setIsSyncingAudio(true);
+    setSyncProgress(0);
+    setTranscriptStatus('Menyiapkan audio...');
     try {
-      const blob = await getMeetingAudio(getSessionNamespace(auth), selectedMeeting.id);
-      if (!blob) throw new Error('Belum ada audio tersimpan untuk sesi ini.');
-      const file = new File([blob], `rekaman-${selectedMeeting.id}.webm`, { type: blob.type || 'audio/webm' });
-      const nextSegments = await transcribeAudioFile(file);
+      const cached = activeAudioBlobRef.current?.meetingId === meetingId ? activeAudioBlobRef.current.blob : null;
+      const blob = cached ?? await getMeetingAudio(getSessionNamespace(auth), meetingId);
+      if (!blob) {
+        throw new Error('Belum ada audio untuk sesi ini. Rekam ulang atau unggah file audio lewat panel Data Ingest.');
+      }
+      const extension = getAudioExtensionFromBlob(blob);
+      const liveKeys = collectLiveTextKeys(liveSegmentsRef.current);
+      const baseSegments = transcriptToSegments(selectedMeeting.transcript ?? '')
+        .filter((segment) => !liveKeys.has(segment.text.trim().toLowerCase()));
+      const streamedSegments: TranscriptSegment[] = [];
+      const nextSegments = await transcribeAudioSource(
+        blob,
+        'rekaman-' + meetingId + '.' + extension,
+        apiKey,
+        (message, progress) => {
+          if (typeof progress === 'number') setSyncProgress(progress);
+          setTranscriptStatus(message + (typeof progress === 'number' ? ' · ' + progress + '%' : ''));
+        },
+        (chunkSegments) => {
+          streamedSegments.push(...chunkSegments);
+          const mergedSoFar = mergeTranscriptSegments(
+            baseSegments.length ? baseSegments : recordingBaselineRef.current,
+            streamedSegments
+          );
+          setSegments(mergedSoFar);
+          setTranscriptDraft(segmentsToTranscript(mergedSoFar));
+        }
+      );
       if (!nextSegments.length) throw new Error('Transkripsi tidak menghasilkan teks.');
-      persistTranscript(nextSegments);
-      pushToast(t('syncComplete'), 'success');
+      const merged = mergeTranscriptSegments(
+        baseSegments.length ? baseSegments : recordingBaselineRef.current,
+        nextSegments
+      );
+      liveSegmentsRef.current = [];
+      liveFinalRef.current = '';
+      recordingBaselineRef.current = [];
+      setLiveCaption('');
+      setLiveInterim('');
+      persistTranscript(merged, meetingId);
+      setSyncProgress(100);
+      setTranscriptStatus('Transkrip sinkron · ' + nextSegments.length + ' segmen baru');
+      pushToast(t('syncComplete') + ' (' + nextSegments.length + ' segmen).', 'success');
     } catch (error) {
-      console.error('Sinkronisasi audio gagal:', error);
-      pushToast(error instanceof Error ? error.message : 'Sinkronisasi audio gagal.', 'error');
+      setTranscriptStatus('');
+      reportAIError('Sinkronisasi audio', error);
     } finally {
       setIsSyncingAudio(false);
     }
   };
 
+  // Audit Sinyal: sorot kalimat ambigu + beri saran perbaikan tanpa API key.
+  const runSignalAudit = () => {
+    if (!segments.length) {
+      pushToast('Audit Sinyal membutuhkan transkrip. Rekam suara atau impor file terlebih dahulu.', 'warning');
+      return;
+    }
+    const findings: AuditFinding[] = [];
+    const nextSegments = segments.map((segment) => {
+      const audit = auditSegmentText(segment.text, segment.confidence);
+      if (!audit) return segment.isAmbiguous ? { ...segment, isAmbiguous: false } : segment;
+      findings.push({
+        segmentId: segment.id,
+        timestamp: segment.timestamp,
+        text: segment.text,
+        reasons: audit.reasons,
+        suggestion: audit.suggestion
+      });
+      return { ...segment, isAmbiguous: true };
+    });
+    setSegments(nextSegments);
+    setAuditFindings(findings);
+    setTranscriptMode('review');
+    pushToast(
+      findings.length
+        ? 'Audit Sinyal: ' + findings.length + ' bagian ambigu disorot. Terapkan saran pada panel di bawah transkrip.'
+        : 'Audit Sinyal bersih: semua kalimat terbaca jelas.',
+      findings.length ? 'warning' : 'success'
+    );
+  };
+
+  const applyAuditSuggestion = (finding: AuditFinding) => {
+    const nextSegments = segments.map((segment) => (
+      segment.timestamp === finding.timestamp && segment.text === finding.text
+        ? { ...segment, text: finding.suggestion, isAmbiguous: false, confidence: 1 }
+        : segment
+    ));
+    persistTranscript(nextSegments);
+    setAuditFindings((previous) => previous.filter((item) => item !== finding));
+    pushToast('Saran audit diterapkan pada segmen ' + finding.timestamp + '.', 'success');
+  };
+
   const correctTranscriptWithAI = async () => {
-    if (!geminiApiKey || !segments.length || !selectedMeetingId) return;
+    if (!segments.length || !selectedMeetingId) return;
+    const apiKey = ensureGeminiKey('Kalibrasi transkrip');
+    if (!apiKey) return;
     setIsCorrecting(true);
     try {
-      const response = await callGeminiV1Beta(geminiApiKey, [{
+      const response = await callGeminiV1Beta(apiKey, [{
         text: 'Perbaiki transkrip rapat berikut tanpa mengubah makna. Pertahankan format "[MM:SS] teks". '
           + 'Untuk bagian yang masih tidak jelas, tulis [[AMBIG: teks asli | saran]]. Kembalikan transkrip saja.\n\n'
           + segmentsToTranscript(segments)
@@ -2434,8 +4050,7 @@ export default function App() {
       persistTranscript(nextSegments);
       pushToast(t('syncComplete'), 'success');
     } catch (error) {
-      console.error('Kalibrasi transkrip gagal:', error);
-      pushToast(error instanceof Error ? error.message : 'Kalibrasi transkrip gagal.', 'error');
+      reportAIError('Kalibrasi transkrip', error);
     } finally {
       setIsCorrecting(false);
     }
@@ -2443,15 +4058,15 @@ export default function App() {
 
   const generateNotes = async () => {
     if (!selectedMeetingId) return;
-    const transcript = segments.length ? segmentsToTranscript(segments) : transcriptDraft;
+    const storedTranscript = meetingsRef.current
+      .find((meeting) => meeting.id === selectedMeetingId)?.transcript?.trim();
+    const transcript = storedTranscript || (segments.length ? segmentsToTranscript(segments) : transcriptDraft);
     if (!transcript.trim()) {
       pushToast(t('emptyTranscript'), 'warning');
       return;
     }
-    if (!geminiApiKey) {
-      pushToast('Kunci Gemini belum diatur.', 'warning');
-      return;
-    }
+    const apiKey = ensureGeminiKey('Sintesis intel');
+    if (!apiKey) return;
     setIsGeneratingNotes(true);
     try {
       const styleInstruction = summaryStyle === 'detailed'
@@ -2459,12 +4074,14 @@ export default function App() {
         : summaryStyle === 'tasks'
           ? 'Fokus pada tugas, penanggung jawab, dan tenggat.'
           : 'Ringkasan eksekutif padat dan berorientasi keputusan.';
-      const response = await callGeminiV1Beta(geminiApiKey, [{
-        text: `Anda notulis rapat profesional. Gaya: ${styleInstruction} `
+      const response = await callGeminiV1Beta(apiKey, [{
+        text: 'Anda notulis rapat profesional. Gaya: ' + styleInstruction + ' '
           + 'Balas hanya JSON: {"executive_summary":"...","key_points":["..."],'
-          + '"action_items":[{"task":"...","done":false}]}. Gunakan bahasa yang sama dengan transkrip.\n\n'
+          + '"action_items":[{"task":"...","done":false}]}. Gunakan bahasa yang sama dengan transkrip. '
+          + 'key_points berisi 4-7 poin pembahasan sebagai kalimat utuh dan bersih: tanpa nomor, tanpa awalan angka, tanpa tanda hubung, tanpa simbol bullet. '
+          + 'action_items berupa tindak lanjut konkret beserta penanggung jawab dan tenggat bila disebutkan.\n\n'
           + transcript
-      }]);
+      }], { json: true });
       const notes = normalizeGeneratedNotes(parseJsonObject(response));
       updateMeeting(selectedMeetingId, {
         executive_summary: notes.executive_summary,
@@ -2472,10 +4089,9 @@ export default function App() {
         action_items: notes.action_items,
         status: 'completed'
       });
-      pushToast(t('summarize'), 'success');
+      pushToast('Sintesis intel selesai: ringkasan eksekutif, poin pembahasan, dan tindak lanjut diperbarui.', 'success');
     } catch (error) {
-      console.error('Sintesis notula gagal:', error);
-      pushToast(error instanceof Error ? error.message : 'Sintesis notula gagal.', 'error');
+      reportAIError('Sintesis notula', error);
     } finally {
       setIsGeneratingNotes(false);
     }
@@ -2500,10 +4116,10 @@ export default function App() {
       next.push({
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         file,
-        previewUrl: kind === 'audio' || kind === 'image' ? URL.createObjectURL(file) : null,
+        previewUrl: kind === 'image' ? URL.createObjectURL(file) : null,
         status: 'queued',
         progress: 0,
-        ...(statusMessage ? { statusMessage } : {})
+        ...(statusMessage ? { durationLabel: statusMessage } : {})
       });
     }
     if (next.length) setCaptureFiles((previous) => [...previous, ...next]);
@@ -2517,52 +4133,116 @@ export default function App() {
     }));
   };
 
+  const cancelIngest = () => {
+    const controller = ingestAbortRef.current;
+    if (!controller) return;
+    controller.abort();
+    setCaptureFiles((previous) => previous.map((entry) =>
+      entry.status === 'processing'
+        ? { ...entry, status: 'queued', progress: 0, statusMessage: 'Menghentikan proses...' }
+        : entry));
+  };
+
   const processCaptureFiles = async () => {
     if (!selectedMeetingId) return;
-    setIsIngesting(true);
     const queued = captureFiles.filter((item) => item.status === 'queued' || item.status === 'error');
-    for (const item of queued) {
+    if (!queued.length) return;
+    const needsAi = queued.some((item) => {
+      const kind = getFileKind(item.file);
+      return kind === 'audio' || kind === 'image';
+    });
+    let apiKey = '';
+    if (needsAi) {
+      const resolved = ensureGeminiKey('Transkrip file');
+      if (!resolved) {
+        setCaptureFiles((previous) => previous.map((entry) => {
+          if (!queued.some((item) => item.id === entry.id)) return entry;
+          const kind = getFileKind(entry.file);
+          if (kind !== 'audio' && kind !== 'image') return entry;
+          return { ...entry, status: 'error', progress: 100, error: GEMINI_KEY_MISSING_MESSAGE };
+        }));
+        return;
+      }
+      apiKey = resolved;
+    }
+    const controller = new AbortController();
+    ingestAbortRef.current = controller;
+    const { signal } = controller;
+    setIsIngesting(true);
+    setIngestProgress(0);
+    let completedCount = 0;
+    let failedCount = 0;
+    let aborted = false;
+    for (const [queueIndex, item] of queued.entries()) {
+      if (signal.aborted) { aborted = true; break; }
       const update = (patch: Partial<CaptureFile>) => {
         setCaptureFiles((previous) => previous.map((entry) =>
           entry.id === item.id ? { ...entry, ...patch } : entry));
+        if (typeof patch.progress === 'number') {
+          setIngestProgress(Math.min(100, Math.round(((queueIndex + patch.progress / 100) / queued.length) * 100)));
+        }
       };
-      update({ status: 'processing', progress: 35 });
+      const kind = getFileKind(item.file);
+      const baseSegments = transcriptToSegments(
+        meetingsRef.current.find((meeting) => meeting.id === selectedMeetingId)?.transcript ?? ''
+      );
+      update({
+        status: 'processing',
+        progress: 0,
+        ...(kind === 'audio' ? { statusMessage: 'Membaca & memvalidasi berkas audio...' } : {})
+      });
+      const streamedSegments: TranscriptSegment[] = [];
       try {
-        const kind = getFileKind(item.file);
         if (kind === 'audio') {
-          const nextSegments = await transcribeAudioFile(item.file);
+          const nextSegments = await transcribeAudioSource(item.file, item.file.name, apiKey, (message, progress) =>
+            update({
+              ...(typeof progress === 'number' ? { progress } : {}),
+              statusMessage: message
+            }), (chunkSegments) => {
+            streamedSegments.push(...chunkSegments);
+            const mergedSoFar = [...baseSegments, ...streamedSegments];
+            setSegments(mergedSoFar);
+            setTranscriptDraft(segmentsToTranscript(mergedSoFar));
+          }, signal);
           if (!nextSegments.length) throw new Error('Tidak ada teks yang terdeteksi.');
-          const current = meetingsRef.current.find((meeting) => meeting.id === selectedMeetingId);
-          const merged = [...transcriptToSegments(current?.transcript ?? ''), ...nextSegments];
+          update({ progress: 95, statusMessage: 'Menyimpan transkrip & sinkronisasi ke riwayat rapat...' });
+          const merged = [...baseSegments, ...nextSegments];
           persistTranscript(merged);
-          update({ status: 'done', progress: 100, statusMessage: `${nextSegments.length} segmen` });
+          completedCount += 1;
+          update({ status: 'done', progress: 100, statusMessage: `${nextSegments.length} segmen transkrip` });
         } else if (kind === 'text') {
+          update({ progress: 30, statusMessage: 'Membaca berkas teks...' });
           const text = await readFileAsText(item.file);
           const nextSegments = transcriptToSegments(text);
           const current = meetingsRef.current.find((meeting) => meeting.id === selectedMeetingId);
           persistTranscript([...transcriptToSegments(current?.transcript ?? ''), ...nextSegments]);
+          completedCount += 1;
           update({ status: 'done', progress: 100, statusMessage: `${text.length} karakter` });
         } else if (kind === 'pdf') {
+          update({ progress: 30, statusMessage: 'Membaca PDF...' });
           const text = await extractPdfText(item.file);
           const current = meetingsRef.current.find((meeting) => meeting.id === selectedMeetingId);
           persistTranscript([
             ...transcriptToSegments(current?.transcript ?? ''),
             ...transcriptToSegments(text)
           ]);
+          completedCount += 1;
           update({ status: 'done', progress: 100, statusMessage: 'PDF terbaca' });
         } else if (kind === 'office') {
+          update({ progress: 30, statusMessage: 'Membaca dokumen...' });
           const text = await extractOfficeText(item.file);
           const current = meetingsRef.current.find((meeting) => meeting.id === selectedMeetingId);
           persistTranscript([
             ...transcriptToSegments(current?.transcript ?? ''),
             ...transcriptToSegments(text)
           ]);
+          completedCount += 1;
           update({ status: 'done', progress: 100, statusMessage: 'Dokumen terbaca' });
         } else if (kind === 'image') {
-          if (!geminiApiKey) throw new Error('Kunci AI diperlukan untuk membaca materi gambar.');
+          update({ progress: 30, statusMessage: 'Menganalisis gambar...' });
           const compressed = await compressImageFile(item.file);
           const base64 = await readFileAsBase64(compressed);
-          const text = await callGeminiV1Beta(geminiApiKey, [
+          const text = await callGeminiV1Beta(apiKey, [
             { text: 'Ekstrak seluruh teks dan poin penting dari gambar materi rapat ini. Kembalikan teks biasa.' },
             { inlineData: { mimeType: 'image/jpeg', data: base64 } }
           ]);
@@ -2571,33 +4251,70 @@ export default function App() {
             ...transcriptToSegments(current?.transcript ?? ''),
             ...transcriptToSegments(text)
           ]);
+          completedCount += 1;
           update({ status: 'done', progress: 100, statusMessage: 'Gambar terbaca' });
         } else {
           update({ status: 'error', progress: 100, error: 'Format file tidak dikenali.' });
         }
       } catch (error) {
+        if (isAbortError(error) || signal.aborted) {
+          aborted = true;
+          // Segmen yang sudah diterima tetap disimpan agar kerja tidak hilang.
+          const partial = [...baseSegments, ...streamedSegments];
+          if (streamedSegments.length) persistTranscript(partial);
+          update({
+            status: 'queued',
+            progress: 0,
+            statusMessage: streamedSegments.length
+              ? `${streamedSegments.length} segmen tersimpan sebelum dibatalkan`
+              : 'Dibatalkan — file kembali ke antrean',
+            error: undefined
+          });
+          break;
+        }
         console.error('Ingest file gagal:', item.file.name, error);
+        failedCount += 1;
         update({
           status: 'error',
           progress: 100,
-          error: error instanceof Error ? error.message : 'File gagal diproses.'
+          error: describeGeminiError(error)
         });
       }
     }
+    ingestAbortRef.current = null;
     setIsIngesting(false);
-    pushToast(t('processFiles'), 'success');
+    setIngestProgress(100);
+    if (aborted) {
+      pushToast('Proses ingest dihentikan. File yang belum selesai dikembalikan ke antrean.', 'info');
+      return;
+    }
+    if (failedCount && !completedCount) {
+      pushToast('Tidak ada file yang berhasil diproses. Periksa pesan error pada antrean file.', 'error');
+    } else if (failedCount) {
+      pushToast(`${completedCount} file berhasil, ${failedCount} file gagal. Periksa detail pada antrean.`, 'warning');
+    } else {
+      pushToast('Transkrip siap. Klik "Sintesis Intel" pada panel catatan untuk membuat ringkasan eksekutif, poin pembahasan, dan tindak lanjut.', 'success');
+    }
   };
 
   const handlePickOutputFolder = async () => {
+    if (!isDirectoryPickerSupported()) {
+      pushToast('Browser ini tidak mendukung pemilihan folder. File akan diunduh ke folder Downloads perangkat.', 'info');
+      return;
+    }
     const picker = (window as unknown as WindowWithFileSystemAccess).showDirectoryPicker;
     if (!picker) {
-      pushToast(t('btnPickFolderNotSupported'), 'warning');
+      pushToast('File akan diunduh ke folder Downloads perangkat.', 'info');
       return;
     }
     try {
       const handle = await picker({ mode: 'readwrite' });
+      outputFolderRef.current = handle;
       setOutputFolderHandle(handle);
-      pushToast(`${t('folderSelected')} ${handle.name}`, 'success');
+      await saveDirectoryHandle(handle).catch((error) => {
+        console.warn('Folder lokal tidak dapat dipersistenkan:', error);
+      });
+      pushToast(`${t('folderSelected')} ${handle.name} · auto-save senyap aktif`, 'success');
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') return;
       console.error('Pemilihan folder output gagal:', error);
@@ -2607,14 +4324,29 @@ export default function App() {
 
   const getSessionsWithAudio = () => meetings.filter((meeting) => (audioBlobSizes[meeting.id] ?? 0) > 0);
 
+  // Satu-satunya jalur ekspor audio: hanya saat tombol "Ekspor Audio (.mp3)" diklik.
   const handleDownloadAudio = async (meeting: Meeting) => {
     if (!auth) return;
+    const namespace = getSessionNamespace(auth);
     try {
-      const blob = await getMeetingAudio(getSessionNamespace(auth), meeting.id);
+      const blob = (activeAudioBlobRef.current?.meetingId === meeting.id
+        ? activeAudioBlobRef.current.blob
+        : null)
+        ?? await getMeetingAudio(namespace, meeting.id)
+        ?? await loadRecordingArchive(namespace, meeting.id);
       if (!blob) throw new Error(t('storageNoAudio'));
-      await exportSessionFiles(meeting, blob);
+      const extension = getAudioExtensionFromBlob(blob);
+      const fileName = 'ABBA_' + sanitizeFileName(meeting.title) + '_' + fileStamp() + '.' + extension;
+      const folderName = await saveSessionFiles([{ name: fileName, data: blob }]);
+      setOutputHistory((previous) => [{
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        fileName,
+        time: new Date().toLocaleTimeString(language === 'id' ? 'id-ID' : 'en-US'),
+        size: formatFileSize(blob.size)
+      }, ...previous].slice(0, 40));
+      pushToast(fileName + (folderName ? ' diekspor ke folder ' + folderName : ' diekspor ke folder Downloads') + '.', 'success');
     } catch (error) {
-      console.error('Unduhan audio gagal:', error);
+      console.error('Ekspor audio gagal:', error);
       pushToast(t('downloadError'), 'error');
     }
   };
@@ -2624,6 +4356,8 @@ export default function App() {
     if (!window.confirm(t('confirmDeleteAudio').replace('{title}', meeting.title))) return;
     try {
       await deleteStoredAudio(getSessionNamespace(auth), meeting.id);
+      await deleteRecordingArchive(getSessionNamespace(auth), meeting.id);
+      if (activeAudioBlobRef.current?.meetingId === meeting.id) activeAudioBlobRef.current = null;
       updateMeeting(meeting.id, { audio_file_name: undefined, audio_mime_type: undefined });
       setAudioVersion((version) => version + 1);
       void refreshStorageEstimate();
@@ -2662,11 +4396,13 @@ export default function App() {
           };
         }))
       };
-      downloadBlobFile(JSON.stringify(payload, null, 2), `ABBA_Backup_${fileStamp()}.json`);
+      const folderName = await saveSessionFiles([
+        { name: 'ABBA_Backup_' + fileStamp() + '.json', data: JSON.stringify(payload, null, 2) }
+      ]);
       const now = Date.now();
       localStorage.setItem(LAST_BACKUP_STORAGE, String(now));
       setLastBackupAt(now);
-      pushToast(t('backup'), 'success');
+      pushToast(folderName ? t('folderSelected') + ' ' + folderName : t('backup'), 'success');
     } catch (error) {
       console.error('Backup gagal:', error);
       pushToast('Backup gagal dibuat.', 'error');
@@ -2763,28 +4499,260 @@ export default function App() {
   if (authError) {
     return <main className="auth-screen"><section className="auth-card"><h1>Gerbang akses gagal dimuat</h1><p role="alert">{authError}</p></section></main>;
   }
+  if (viewerMeeting) {
+    const viewerSegments = transcriptToSegments(viewerMeeting.transcript ?? '');
+    const viewerSummary = viewerMeeting.executive_summary ?? '';
+    const viewerPoints = viewerMeeting.key_points ?? [];
+    const viewerActions = viewerMeeting.action_items ?? [];
+    const viewerStatusClass = viewerMeeting.status === 'completed' ? 'status-capsule capsule-success' : 'status-capsule capsule-draft';
+    const viewerTaskClass = (done: boolean) => done ? 'task-capsule task-done' : 'task-capsule';
+    return (
+      <div className="modern-root">
+        <div className="glow-mesh" aria-hidden="true" />
+
+        <nav className="capsule-nav no-print">
+          <div className="brand-group">
+            <div className="brand-icon"><img src="/logo-abba.png" alt="" /></div>
+            <div>
+              <div className="brand-title">ABBA Smart Meeting</div>
+              <div className="brand-sub">{t('appSubtitle')}</div>
+            </div>
+          </div>
+          <div className="nav-actions">
+            <span className="viewer-badge"><FileText size={13} /> {t('viewerMode')} · {t('viewerOnlyRead')}</span>
+            <button type="button" className="action-pill pill-secondary" onClick={exitViewerMode}>
+              {t('viewerExit')}
+            </button>
+          </div>
+        </nav>
+
+        <div className="content-container">
+          <div className="detail-view">
+            <div className="hero-session">
+              <div className="hero-text">
+                <div className="hero-capsules">
+                  <span className={viewerStatusClass}>
+                    {viewerMeeting.status === 'completed' ? t('completed') : t('draft')}
+                  </span>
+                  <span className="date-capsule">
+                    <Calendar size={12} />
+                    {new Date(viewerMeeting.meeting_date).toLocaleDateString(language === 'id' ? 'id-ID' : 'en-US', { day: 'numeric', month: 'short', year: 'numeric' })}
+                  </span>
+                  <span className="viewer-code-chip">{t('viewerCodeLabel')}: {viewerMeeting.viewer_code}</span>
+                </div>
+                <h2>{viewerMeeting.title}</h2>
+                <p>{viewerMeeting.description || t('meetingArchive')}</p>
+              </div>
+            </div>
+
+            <div className="grid-workspace">
+              <div className="workspace-column">
+                <div className="transcript-box">
+                  <div className="transcript-header">
+                    <div className="transcript-heading">
+                      <span className="transcript-label"><FileText size={15} /> {t('transcript')}</span>
+                      <span className="transcript-verification">{t('viewerOnlyRead')}</span>
+                    </div>
+                  </div>
+                  <div className="transcript-review-list">
+                    {viewerSegments.length === 0 ? (
+                      <div className="transcript-empty-state">{t('emptyTranscript')}</div>
+                    ) : viewerSegments.map((segment) => (
+                      <div key={segment.id} className="transcript-segment">
+                        <span className="transcript-segment-time">{segment.timestamp}</span>
+                        <span className="transcript-segment-text">{segment.text}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="workspace-column">
+                <div className="notula-box">
+                  <div className="notula-header">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <FileText size={16} color="#38bdf8" />
+                      <h3>{t('notes')}</h3>
+                    </div>
+                  </div>
+                  {viewerSummary ? (
+                    <div className="notula-content">
+                      <div className="notula-section">
+                        <div className="section-tag"><Tag size={12} /> {t('executiveSummary').toUpperCase()}</div>
+                        <div className="summary-bubble">{viewerSummary}</div>
+                      </div>
+                      {viewerPoints.length > 0 && (
+                        <div className="notula-section">
+                          <div className="section-tag"><Tag size={12} /> {t('keyPoints').toUpperCase()}</div>
+                          <div className="points-list">
+                            {viewerPoints.map((point, index) => (
+                              <div key={index} className="point-item">
+                                <span className="point-bullet" aria-hidden="true" />
+                                <span>{point}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {viewerActions.length > 0 && (
+                        <div className="notula-section">
+                          <div className="section-tag"><Tag size={12} /> {t('actionItems').toUpperCase()}</div>
+                          <div className="task-capsule-list">
+                            {viewerActions.map((item, index) => (
+                              <div key={index} className={viewerTaskClass(item.done)}>
+                                {item.done
+                                  ? <CheckCircle2 size={18} color="#10b981" />
+                                  : <Circle size={18} color="#64748b" />}
+                                <span>{item.task}</span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="empty-notula">
+                      <div className="empty-icon-circle"><Sparkles size={28} color="#38bdf8" /></div>
+                      <h5>{t('noNotes')}</h5>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!auth) {
     const locked = lockSeconds > 0;
     return (
       <main className="auth-screen">
-        <form className="auth-card" onSubmit={(event) => void handleLogin(event)}>
-          <img src="/logo-abba.png" alt="" />
-          <h1>ABBA Smart Meeting</h1>
-          <p>Masukkan kode token untuk melanjutkan.</p>
-          <input
-            id="access-token"
-            type="password"
-            autoComplete="current-password"
-            value={loginToken}
-            onChange={(event) => setLoginToken(event.target.value)}
-            placeholder="Masukkan Kode Token..."
-            aria-label="Masukkan Kode Token"
-            disabled={locked}
-            autoFocus
-          />
+        <div className="auth-panel">
+          <div className="auth-tabs" role="tablist" aria-label="Metode masuk">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={authTab === 'token'}
+              className={authTab === 'token' ? 'active' : ''}
+              onClick={() => { setAuthTab('token'); setLoginMessage(''); setAuthNotice(''); }}
+            >
+              Token
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={authTab === 'email'}
+              className={authTab === 'email' ? 'active' : ''}
+              onClick={() => { setAuthTab('email'); setLoginMessage(''); setAuthNotice(''); }}
+            >
+              Email &amp; Sandi
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={authTab === 'recovery'}
+              className={authTab === 'recovery' ? 'active' : ''}
+              onClick={() => { setAuthTab('recovery'); setLoginMessage(''); setAuthNotice(''); }}
+            >
+              Pemulihan
+            </button>
+          </div>
+
+          {authTab === 'token' && (
+            <form className="auth-card" onSubmit={(event) => void handleLogin(event)}>
+              <img src="/logo-abba.png" alt="" />
+              <h1>ABBA Smart Meeting</h1>
+              <p>Masukkan kode token untuk melanjutkan.</p>
+              <input
+                id="access-token"
+                type="password"
+                autoComplete="current-password"
+                value={loginToken}
+                onChange={(event) => setLoginToken(event.target.value)}
+                placeholder="Masukkan Kode Token..."
+                aria-label="Masukkan Kode Token"
+                disabled={locked}
+                autoFocus
+              />
+              <button type="submit" className="btn-modal-save" disabled={locked}>Masuk</button>
+            </form>
+          )}
+
+          {authTab === 'email' && (
+            <form className="auth-card" onSubmit={(event) => void handleEmailLogin(event)}>
+              <img src="/logo-abba.png" alt="" />
+              <h1>Masuk Admin / Host</h1>
+              <p>Gunakan email dan sandi akun Supabase Anda.</p>
+              <input
+                type="email"
+                autoComplete="email"
+                value={emailDraft}
+                onChange={(event) => setEmailDraft(event.target.value)}
+                placeholder="nama@perusahaan.com"
+                aria-label="Email"
+              />
+              <input
+                type="password"
+                autoComplete="current-password"
+                value={passwordDraft}
+                onChange={(event) => setPasswordDraft(event.target.value)}
+                placeholder="Sandi"
+                aria-label="Sandi"
+              />
+              <button type="submit" className="btn-modal-save" disabled={emailLoading}>
+                {emailLoading ? t('processing') : 'Masuk'}
+              </button>
+              <button
+                type="button"
+                className="auth-link-button"
+                onClick={() => void handlePasswordReset()}
+              >
+                Lupa sandi? Kirim tautan reset ke email
+              </button>
+            </form>
+          )}
+
+          {authTab === 'recovery' && (
+            <form className="auth-card" onSubmit={(event) => void handleRecoveryLogin(event)}>
+              <img src="/logo-abba.png" alt="" />
+              <h1>Pemulihan Akses</h1>
+              <p>Masukkan Master Recovery Key yang dibuat dari Pengaturan.</p>
+              <input
+                type="password"
+                autoComplete="off"
+                value={recoveryDraft}
+                onChange={(event) => setRecoveryDraft(event.target.value)}
+                placeholder="RECOVERY-XXXX-XXXX-XXXX"
+                aria-label="Master Recovery Key"
+              />
+              <button type="submit" className="btn-modal-save">Pulihkan Akses</button>
+            </form>
+          )}
+
           {loginMessage && <p className="auth-message" role="alert">{loginMessage}</p>}
+          {authNotice && <p className="auth-message" role="status">{authNotice}</p>}
           {locked && <p className="auth-message" role="status">Terlalu banyak percobaan. Coba lagi dalam {lockSeconds} detik.</p>}
-          <button type="submit" className="btn-modal-save" disabled={locked}>Masuk</button>
+        </div>
+
+        <form className="auth-viewer-card" onSubmit={(event) => void handleViewerLogin(event)}>
+          <h2>{t('viewerAuthTitle')}</h2>
+          <p>{t('viewerAuthHelp')}</p>
+          <input
+            id="viewer-code"
+            type="text"
+            autoComplete="off"
+            maxLength={8}
+            value={viewerCodeInput}
+            onChange={(event) => setViewerCodeInput(event.target.value.toUpperCase())}
+            placeholder="Contoh: K7M2QX9P"
+            aria-label={t('viewerCodeLabel')}
+          />
+          {viewerError && <p className="auth-message" role="alert">{viewerError}</p>}
+          <button type="submit" className="btn-modal-save" disabled={viewerLoading}>
+            {viewerLoading ? t('processing') : t('viewerEnter')}
+          </button>
         </form>
       </main>
     );
@@ -2806,6 +4774,30 @@ export default function App() {
           <span className={`network-status ${isOnline ? '' : 'is-offline'}`}>
             <i /> {isOnline ? t('networkOnline') : t('networkOffline')}
           </span>
+          {syncQueueCount > 0 && (
+            <span className="sync-queue-badge" title="Perubahan menunggu dikirim ke Supabase">
+              SYNC {syncQueueCount}
+            </span>
+          )}
+          {installAvailable && (
+            <button
+              type="button"
+              className="action-pill pill-install"
+              onClick={() => {
+                const prompt = installPromptRef.current;
+                if (!prompt) return;
+                void prompt.prompt().then(() => prompt.userChoice).then((choice) => {
+                  if (choice.outcome === 'accepted') {
+                    installPromptRef.current = null;
+                    setInstallAvailable(false);
+                    pushToast('Aplikasi ABBA Smart Meeting dipasang di perangkat ini.', 'success');
+                  }
+                }).catch((error) => console.warn('Instalasi aplikasi dibatalkan:', error));
+              }}
+            >
+              <Download size={14} /> Instal Aplikasi
+            </button>
+          )}
           <button
             type="button"
             className="action-pill pill-secondary"
@@ -2859,8 +4851,15 @@ export default function App() {
                       <div className={`timer-display ${isRecording ? 'pulse-timer' : ''}`}>
                         {formatAudioTimestamp(recordingSeconds)}
                       </div>
-                      <div className="frequency-bars">
-                        <i /><i /><i /><i /><i />
+                      <div
+                        className={`spectrum-bars ${isRecording ? 'is-live' : ''}`}
+                        ref={spectrumRef}
+                        role="img"
+                        aria-label={isRecording ? 'Spektrum suara mikrofon aktif' : 'Spektrum suara siaga'}
+                      >
+                        {Array.from({ length: SPECTRUM_BAR_COUNT }, (_, index) => (
+                          <i key={index} />
+                        ))}
                       </div>
                     </div>
                   </div>
@@ -2877,11 +4876,40 @@ export default function App() {
                     <button
                       type="button"
                       className="sync-audio-button"
-                      disabled={!audioUrl || isSyncingAudio}
+                      disabled={isSyncingAudio || (!audioUrl && activeAudioBlobRef.current?.meetingId !== selectedMeeting.id)}
                       onClick={() => void syncAudioTranscript()}
                     >
-                      <Volume2 size={14} /> {isSyncingAudio ? t('syncingAudio') : t('syncAudio')}
+                      <Volume2 size={14} /> {isSyncingAudio ? `Memproses Transkrip • ${syncProgress}%` : t('syncAudio')}
                     </button>
+                    <button
+                      type="button"
+                      className={'folder-local-button' + (outputFolderHandle ? ' is-active' : '')}
+                      onClick={() => void handlePickOutputFolder()}
+                      title={outputFolderHandle
+                        ? 'Auto-save senyap ke folder ' + outputFolderHandle.name
+                        : 'Pilih folder lokal untuk auto-save rekaman (Chrome/Edge desktop)'}
+                    >
+                      📁 {outputFolderHandle ? outputFolderHandle.name : 'Folder Lokal'}
+                    </button>
+                    <label
+                      className={`live-caption-toggle ${liveCaptionEnabled ? 'is-on' : ''}`}
+                      title={`Transkrip real-time Web Speech API (izin mikrofon: ${micPermission}). Aktif otomatis setiap merekam, tanpa API key.`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={liveCaptionEnabled}
+                        disabled={!LIVE_SPEECH_SUPPORTED}
+                        onChange={(event) => {
+                          const next = event.target.checked;
+                          liveCaptionEnabledRef.current = next;
+                          setLiveCaptionEnabled(next);
+                          setLiveSpeechNotice('');
+                          if (!next) stopLiveRecognition();
+                          else if (isRecording) startLiveRecognition();
+                        }}
+                      />
+                      <span>Live Caption</span>
+                    </label>
                   </div>
                   {audioUrl && (
                     <div className="audio-player-wrap">
@@ -2891,11 +4919,12 @@ export default function App() {
                         className="audio-download-button"
                         onClick={() => void handleDownloadAudio(selectedMeeting)}
                       >
-                        <Download size={13} /> Ekspor .webm + .abba.json
+                        <Download size={13} /> Ekspor Audio (.mp3)
                       </button>
                     </div>
                   )}
                   {recordingError && <p className="capture-file-error" role="alert">{recordingError}</p>}
+                  {transcriptStatus && <p className="transcript-status-line" role="status">{transcriptStatus}</p>}
                 </div>
 
                 <div className="upload-material-box">
@@ -2918,6 +4947,16 @@ export default function App() {
                     <div className="upload-material-content-inner">
                       <div
                         className={`capture-dropzone ${isDragging ? 'capture-dropzone-active' : ''}`}
+                        role="button"
+                        tabIndex={0}
+                        aria-label={t('dropzoneHint')}
+                        onClick={() => fileInputRef.current?.click()}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Enter' || event.key === ' ') {
+                            event.preventDefault();
+                            fileInputRef.current?.click();
+                          }
+                        }}
                         onDragOver={(event) => {
                           event.preventDefault();
                           setIsDragging(true);
@@ -2929,22 +4968,23 @@ export default function App() {
                           void addCaptureFiles(event.dataTransfer.files);
                         }}
                       >
-                        <FileAudio size={22} />
-                        <strong>{t('dropFiles')}</strong>
-                        <span>{t('chooseFiles')}</span>
                         <input
                           ref={fileInputRef}
+                          className="capture-dropzone-input"
                           type="file"
                           multiple
                           accept={ACCEPTED_INGEST_EXTENSIONS.join(',')}
+                          onClick={(event) => event.stopPropagation()}
                           onChange={(event) => {
                             if (event.target.files) void addCaptureFiles(event.target.files);
                             event.target.value = '';
                           }}
                         />
-                        <button type="button" onClick={() => fileInputRef.current?.click()}>
-                          {t('chooseFiles')}
-                        </button>
+                        <Upload size={16} className="capture-dropzone-icon" />
+                        <span className="capture-dropzone-text">
+                          Impor Materi &amp; Audio (MP3, M4A, AAC, OGG, WAV, PDF, DOCX)
+                        </span>
+                        <span className="capture-dropzone-add" aria-hidden="true">+ Pilih File</span>
                       </div>
 
                       {captureFiles.length > 0 && (
@@ -2953,39 +4993,81 @@ export default function App() {
                             <span>{t('fileQueue')}</span>
                             <span className="upload-queue-count">{captureFiles.length}</span>
                           </div>
-                          {captureFiles.map((item) => (
-                            <div key={item.id} className="capture-file-card">
-                              <div className="capture-file-preview">
-                                {item.previewUrl && getFileKind(item.file) === 'audio' && <audio controls src={item.previewUrl} />}
-                                {!item.previewUrl && <FileText size={18} />}
-                              </div>
-                              <div className="capture-file-info">
-                                <strong>{item.file.name}</strong>
-                                <span>{formatFileSize(item.file.size)}</span>
-                                <progress value={item.progress} max={100} />
-                                {item.statusMessage && <span>{item.statusMessage}</span>}
-                                {item.error && <span className="capture-file-error">{item.error}</span>}
-                              </div>
-                              <div>
-                                <span className={`capture-file-status capture-status-${item.status}`}>
-                                  {item.status === 'queued' ? t('waiting')
-                                    : item.status === 'processing' ? t('processing')
-                                      : item.status === 'done' ? '✓' : '!'}
-                                </span>
-                                <button type="button" onClick={() => removeCaptureFile(item.id)} aria-label={t('deleteMeeting')}>
+                          {captureFiles.map((item) => {
+                            const kind = getFileKind(item.file);
+                            return (
+                              <div key={item.id} className="capture-file-card">
+                                <div className="capture-file-preview" aria-hidden="true">
+                                  {kind === 'image' && item.previewUrl
+                                    ? <img src={item.previewUrl} alt="" />
+                                    : kind === 'audio' ? <FileAudio size={16} /> : <FileText size={16} />}
+                                </div>
+                                <div className="capture-file-info">
+                                  <strong title={item.file.name}>{item.file.name}</strong>
+                                  <div className="capture-file-meta">
+                                    <span>{formatFileSize(item.file.size)}</span>
+                                    {item.durationLabel && <span>{item.durationLabel}</span>}
+                                    <span className="capture-file-percent">{item.progress}%</span>
+                                    <span className={`capture-file-status capture-status-${item.status}`}>
+                                      {item.status === 'queued' ? t('waiting')
+                                        : item.status === 'processing' ? t('processing')
+                                          : item.status === 'done' ? '✓' : '!'}
+                                    </span>
+                                  </div>
+                                  <progress value={item.progress} max={100} aria-label={`${item.file.name} ${item.progress}%`} />
+                                  {item.statusMessage && <span role="status">{item.statusMessage}</span>}
+                                  {item.error && <span className="capture-file-error" role="alert">{item.error}</span>}
+                                </div>
+                                <button
+                                  type="button"
+                                  className="capture-file-remove"
+                                  onClick={() => removeCaptureFile(item.id)}
+                                  aria-label={`${t('deleteMeeting')}: ${item.file.name}`}
+                                  title={t('deleteMeeting')}
+                                >
                                   <X size={13} />
                                 </button>
                               </div>
+                            );
+                          })}
+                          {isIngesting && (
+                            <div className="ingest-progress-row">
+                              <div className="ingest-progress-label">
+                                <span>{t('processingTranscript')}</span>
+                                <span className="ingest-progress-value">{ingestProgress}%</span>
+                              </div>
+                              <div
+                                className="ingest-progress-bar"
+                                role="progressbar"
+                                aria-valuemin={0}
+                                aria-valuemax={100}
+                                aria-valuenow={ingestProgress}
+                                aria-label={t('processingTranscript')}
+                              >
+                                <span className="ingest-progress-fill" style={{ width: `${ingestProgress}%` }} />
+                              </div>
                             </div>
-                          ))}
-                          <button
-                            type="button"
-                            className="action-pill pill-primary"
-                            disabled={isIngesting || !captureFiles.some((item) => item.status === 'queued' || item.status === 'error')}
-                            onClick={() => void processCaptureFiles()}
-                          >
-                            <Upload size={13} /> {isIngesting ? t('processing') : t('processFiles')}
-                          </button>
+                          )}
+                          <div className="capture-queue-actions">
+                            <button
+                              type="button"
+                              className="action-pill pill-primary"
+                              disabled={isIngesting || !captureFiles.some((item) => item.status === 'queued' || item.status === 'error')}
+                              aria-busy={isIngesting}
+                              onClick={() => void processCaptureFiles()}
+                            >
+                              <Sparkles size={13} /> {isIngesting ? t('processingTranscript') : t('processFilesCta')}
+                            </button>
+                            {isIngesting && (
+                              <button
+                                type="button"
+                                className="action-pill pill-secondary"
+                                onClick={cancelIngest}
+                              >
+                                <Square size={12} /> {t('cancel')}
+                              </button>
+                            )}
+                          </div>
                         </div>
                       )}
                     </div>
@@ -3052,10 +5134,19 @@ export default function App() {
                       <button
                         type="button"
                         className="btn-correct-transcript"
-                        disabled={isCorrecting || !segments.length || !geminiApiKey}
+                        disabled={isCorrecting || !segments.length}
                         onClick={() => void correctTranscriptWithAI()}
                       >
                         <Sparkles size={13} /> {isCorrecting ? t('correcting') : t('correctText')}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-audit-signal"
+                        disabled={!segments.length}
+                        onClick={runSignalAudit}
+                        title="Sorot kalimat ambigu dan berikan saran perbaikannya (tanpa API key)"
+                      >
+                        <Search size={13} /> Audit Sinyal
                       </button>
                       <button
                         type="button"
@@ -3069,11 +5160,26 @@ export default function App() {
                   </div>
 
                   {isRecording && (
-                    <div className="transcript-live-dock">
-                      <span className="transcript-live-dock-label">{t('activeSpeech')}</span>
-                      <p className={`transcript-live-text ${recordingSeconds > 0 ? 'has-live-speech' : ''}`}>
-                        {recordingSeconds > 0 ? `${t('syncingAudio')} · ${formatAudioTimestamp(recordingSeconds)}` : t('waitingSpeech')}
-                      </p>
+                    <div className={`transcript-live-dock ${liveCaptionEnabled && LIVE_SPEECH_SUPPORTED ? 'is-live-speech' : ''}`}>
+                      <span className="transcript-live-dock-label">
+                        <span className="live-dot is-active" />
+                        {liveCaptionEnabled && LIVE_SPEECH_SUPPORTED
+                          ? 'LIVE SPEECH • MENDENGARKAN...'
+                          : 'SPEKTRUM AKTIF · transkripsi Gemini setelah stop'}
+                      </span>
+                      {liveCaptionEnabled && LIVE_SPEECH_SUPPORTED && (
+                        <p className={`transcript-live-text ${(liveCaption || liveInterim).trim() ? 'has-live-speech' : ''}`}>
+                          {liveCaption && <span className="transcript-live-final">{liveCaption}</span>}
+                          {liveInterim && <span className="transcript-live-interim"> {liveInterim}</span>}
+                          {!liveCaption && !liveInterim && <span>{t('waitingSpeech')}</span>}
+                        </p>
+                      )}
+                      {liveSpeechNotice && <span className="transcript-live-hint">{liveSpeechNotice}</span>}
+                      {liveCaptionEnabled && !LIVE_SPEECH_SUPPORTED && (
+                        <span className="transcript-live-hint">
+                          Browser ini belum mendukung transkrip live. Transkrip akurat tetap dibuat dari rekaman MP3 setelah stop.
+                        </span>
+                      )}
                     </div>
                   )}
 
@@ -3133,6 +5239,42 @@ export default function App() {
                       />
                     </div>
                   )}
+
+                  {auditFindings.length > 0 && (
+                    <div className="transcript-audit-panel">
+                      <div className="transcript-audit-head">
+                        <strong>Audit Sinyal · {auditFindings.length} bagian ambigu</strong>
+                        <button type="button" onClick={() => setAuditFindings([])}>Tutup</button>
+                      </div>
+                      {auditFindings.map((finding) => (
+                        <div key={finding.segmentId + finding.timestamp} className="transcript-audit-item">
+                          <div className="transcript-audit-line">
+                            <span className="transcript-audit-time">{finding.timestamp}</span>
+                            <span className="transcript-audit-original">{finding.text}</span>
+                          </div>
+                          <p className="transcript-audit-reason">{finding.reasons.join(' · ')}</p>
+                          <div className="transcript-audit-suggestion">
+                            <span>{finding.suggestion}</span>
+                            <button type="button" onClick={() => applyAuditSuggestion(finding)}>Terapkan</button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {segments.length > 0 && (
+                    <div className="transcript-quick-actions">
+                      <button
+                        type="button"
+                        className="action-pill pill-primary"
+                        disabled={isGeneratingNotes}
+                        onClick={() => void generateNotes()}
+                      >
+                        <Sparkles size={13} /> {isGeneratingNotes ? t('analyzing') : 'Lanjut Sintesis Intel'}
+                      </button>
+                      <span>Ubah transkrip ini menjadi Ringkasan Eksekutif, Poin Pembahasan, dan Tindak Lanjut.</span>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -3165,7 +5307,7 @@ export default function App() {
                       <button type="button" onClick={printMeetingNotes} className="action-pill pill-secondary" style={{ padding: '6px 12px', fontSize: '0.775rem' }}>
                         <Printer size={12} /> {t('printPdf')}
                       </button>
-                      <button type="button" onClick={() => setShowShareModal(true)} className="action-pill pill-secondary" style={{ padding: '6px 12px', fontSize: '0.775rem' }}>
+                      <button type="button" onClick={() => { ensureViewerCode(); setShowShareModal(true); }} className="action-pill pill-secondary" style={{ padding: '6px 12px', fontSize: '0.775rem' }}>
                         <Share2 size={12} /> {t('share')}
                       </button>
                     </div>
@@ -3524,6 +5666,28 @@ export default function App() {
                       </div>
                     )}
                   </div>
+
+                  <div className="master-token-rotation">
+                    <h5>Master Recovery Key</h5>
+                    <p className="settings-help">
+                      Cadangan darurat bila token Master hilang. Kode hanya ditampilkan sekali;
+                      yang tersimpan hanya hash SHA-256-nya.
+                    </p>
+                    <button
+                      type="button"
+                      className="settings-data-button token-generate-button"
+                      onClick={() => void createRecoveryKey()}
+                    >
+                      Buat / Ganti Recovery Key
+                    </button>
+                    {recoveryKeyPreview && (
+                      <div className="token-once-banner" role="status">
+                        <strong>Simpan Master Recovery Key sekarang — kode tidak dapat ditampilkan lagi</strong>
+                        <code>{recoveryKeyPreview}</code>
+                        <button type="button" onClick={() => void copyGeneratedToken(recoveryKeyPreview)}>Salin</button>
+                      </div>
+                    )}
+                  </div>
                   {tokenManagerError && <p className="token-manager-error" role="alert">{tokenManagerError}</p>}
                 </section>
               )}
@@ -3577,7 +5741,7 @@ export default function App() {
               </div>
 
               <div className="storage-folder-actions">
-                {(window as unknown as WindowWithFileSystemAccess).showDirectoryPicker ? (
+                {isDirectoryPickerSupported() ? (
                   <button
                     type="button"
                     className={`settings-data-button ${outputFolderHandle ? 'is-active' : ''}`}
@@ -3596,7 +5760,9 @@ export default function App() {
                   </button>
                 )}
                 {outputFolderHandle && (
-                  <span className="storage-folder-name">{t('folderSelected')} {outputFolderHandle.name}</span>
+                  <span className="storage-folder-name">
+                    {t('folderSelected')} {outputFolderHandle.name} · auto-save senyap
+                  </span>
                 )}
                 {!outputFolderHandle && <span className="storage-folder-name">{t('folderDefault')}</span>}
               </div>
@@ -3670,6 +5836,29 @@ export default function App() {
                 <X size={18} />
               </button>
             </div>
+
+            {selectedMeeting && (
+              <div className="viewer-code-panel">
+                <span className="viewer-code-label">{t('viewerCodeLabel').toUpperCase()}</span>
+                {selectedMeeting.viewer_code ? (
+                  <>
+                    <code className="viewer-code-value">{selectedMeeting.viewer_code}</code>
+                    <button
+                      type="button"
+                      className="settings-data-button"
+                      onClick={() => void copyGeneratedToken(selectedMeeting.viewer_code ?? '')}
+                    >
+                      <Copy size={12} /> {t('copied') === 'Tersalin' ? 'Salin Kode' : 'Copy Code'}
+                    </button>
+                  </>
+                ) : (
+                  <button type="button" className="settings-data-button" onClick={ensureViewerCode}>
+                    + {t('viewerCodeLabel')}
+                  </button>
+                )}
+                <p className="viewer-code-help">{t('viewerCodeHelp')}</p>
+              </div>
+            )}
 
             <div style={{ margin: '0.85rem 0' }}>
               <span style={{ fontSize: '0.75rem', color: '#94a3b8', fontWeight: 600, display: 'block', marginBottom: 6 }}>{t('presets').toUpperCase()}:</span>

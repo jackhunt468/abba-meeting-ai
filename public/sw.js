@@ -1,11 +1,22 @@
-const CACHE_NAME = 'abba-smart-meeting-v1';
-const APP_SHELL = ['/', '/index.html', '/logo-abba.png'];
+const CACHE_NAME = 'abba-smart-meeting-v2';
+const APP_SHELL = [
+  '/',
+  '/index.html',
+  '/manifest.webmanifest',
+  '/logo-abba.png',
+  '/icons/icon-192.png',
+  '/icons/icon-512.png',
+  '/icons/icon-maskable-512.png',
+  '/icons/apple-touch-icon.png'
+];
 const STATIC_ASSET_PATTERN = /\.(?:m?js|css|png|jpe?g|svg|webp|ico|woff2?|ttf|webmanifest)$/i;
 
 self.addEventListener('install', (event) => {
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE_NAME);
-    await cache.addAll(APP_SHELL);
+    await cache.addAll(APP_SHELL).catch((error) => {
+      console.warn('App shell tidak sepenuhnya tersimpan saat instalasi:', error);
+    });
     const appShell = await cache.match('/index.html') || await cache.match('/');
     if (appShell) {
       const html = await appShell.text();
@@ -52,7 +63,7 @@ self.addEventListener('fetch', (event) => {
           }
           return response;
         })
-        .catch(async () => (await caches.match('/index.html')) || (await caches.match('/')))
+        .catch(async () => (await caches.match('/index.html')) || (await caches.match('/')) || (await caches.match('/manifest.webmanifest')))
     );
     return;
   }
