@@ -50,6 +50,7 @@ interface WritableFileStream {
 
 interface OutputFileHandle {
   createWritable: () => Promise<WritableFileStream>;
+  getFile: () => Promise<{ size: number; name?: string }>;
 }
 
 interface OutputDirectoryHandle {
@@ -558,7 +559,7 @@ const MAX_GEMINI_CHUNK_BYTES = 15 * 1024 * 1024;
 // menjawab 404 diingat lalu dilewati agar tidak menambah delay di panggilan lain.
 // Model stabil yang terverifikasi dipakai lebih dulu agar tidak ada panggilan
 // yang pasti berakhir 404; model lain hanya jaring pengaman.
-const GEMINI_MODEL_CHAIN = ['gemini-2.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+const GEMINI_MODEL_CHAIN = ['gemini-2.5-flash', 'gemini-3.8-flash'];
 const GEMINI_TRANSCRIBE_MODEL = 'gemini-2.5-flash';
 const GEMINI_FALLBACK_MODELS = GEMINI_MODEL_CHAIN.slice(1);
 const geminiUnavailableModels = new Set<string>();
@@ -2280,7 +2281,8 @@ export default function App() {
   const [masterTokenDraft, setMasterTokenDraft] = useState('');
   const [tokenManagerError, setTokenManagerError] = useState('');
 
-  const [isRecording, setIsRecording] = useState(false);
+     const [isRecording, setIsRecording] = useState(false);
+   const [recordingPart, setRecordingPart] = useState(1);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [recordingError, setRecordingError] = useState('');
   const [isSyncingAudio, setIsSyncingAudio] = useState(false);
@@ -2324,7 +2326,6 @@ export default function App() {
   const [segments, setSegments] = useState<TranscriptSegment[]>([]);
   const [transcriptDraft, setTranscriptDraft] = useState('');
   const [transcriptMode, setTranscriptMode] = useState<'review' | 'edit'>('review');
-  const [showAmbiguities, setShowAmbiguities] = useState(false);
   const [correctionSegmentId, setCorrectionSegmentId] = useState<string | null>(null);
   const [correctionDraft, setCorrectionDraft] = useState('');
   const [isCorrecting, setIsCorrecting] = useState(false);
@@ -2395,6 +2396,9 @@ export default function App() {
   // Handle folder yang langsung dipegang di memori agar penulisan file tetap
   // berjalan meski permission dari IndexedDB kadaluarsa.
   const activeDirHandleRef = useRef<OutputDirectoryHandle | null>(null);
+  const recordingFileStampRef = useRef<string>('');
+  const recordingPartRef = useRef<number>(1);
+  const partRotationTimerRef = useRef<number | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const recordingStartingRef = useRef(false);
   const micPermissionRef = useRef<'unknown' | 'granted' | 'denied' | 'prompt'>('unknown');
@@ -3463,12 +3467,24 @@ export default function App() {
     }
     try {
       // JANGAN panggil requestPermission() di sini — sudah tidak ada user gesture.
-      await writeFileToDirectory(targetHandle, fileName, audioBlob);
+      // Tulis audio: createWritable -> write -> wajib close.
+      const audioFileHandle = await targetHandle.getFileHandle(fileName, { create: true });
+      const audioWritable = await audioFileHandle.createWritable();
+      await audioWritable.write(audioBlob);
+      await audioWritable.close();
       if (meetingSnapshot !== undefined) {
         const sidecarName = fileName.replace(/\.[^.]+$/, '') + '.abba.json';
-        await writeFileToDirectory(targetHandle, sidecarName, JSON.stringify(meetingSnapshot, null, 2));
+        const jsonFileHandle = await targetHandle.getFileHandle(sidecarName, { create: true });
+        const jsonWritable = await jsonFileHandle.createWritable();
+        await jsonWritable.write(JSON.stringify(meetingSnapshot, null, 2));
+        await jsonWritable.close();
       }
-      pushToast('✅ File tersimpan di folder ' + targetHandle.name + ': ' + fileName, 'success');
+      // Verifikasi fisik: baca ulang ukuran file dari folder setelah close().
+      const savedFile = await audioFileHandle.getFile();
+      const sizeLabel = savedFile.size < 1024 * 1024
+        ? `${Math.max(1, Math.round(savedFile.size / 1024))} KB`
+        : `${(savedFile.size / (1024 * 1024)).toFixed(1)} MB`;
+      pushToast('✅ Tersimpan ke ' + targetHandle.name + ': ' + fileName + ' (' + sizeLabel + ')', 'success');
       return targetHandle.name;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error ?? 'gagal menulis file');
@@ -3478,7 +3494,7 @@ export default function App() {
     }
   };
 
-  const finishRecording = async (chunks: Blob[], space: string, meetingId: string) => {
+  const finishRecording = async (chunks: Blob[], space: string, meetingId: string, partNumber = 1, isFinal = true) => {
     const rawBlob = new Blob(chunks, { type: chunks[0]?.type || 'audio/webm' });
     if (!rawBlob.size) {
       pushToast('Rekaman kosong: mikrofon tidak mengirim audio. Periksa izin mikrofon lalu coba lagi.', 'warning');
@@ -3498,15 +3514,17 @@ export default function App() {
         blob = rawBlob;
       }
     }
-    if (!blob || blob.size === 0) {
+    // Validasi ukuran: jika hasil transkode kosong/tidak valid, pakai Blob asli.
+    if (!blob || blob.size < 100) {
       blob = rawBlob;
     }
-    if (!blob || blob.size === 0) {
+    if (!blob || blob.size < 100) {
       pushToast('Rekaman kosong: mikrofon tidak mengirim audio. Periksa izin mikrofon lalu coba lagi.', 'warning');
       return;
     }
     const extension = getAudioExtensionFromBlob(blob);
-    const fileName = 'ABBA_Meeting_' + meetingFileStamp() + '.' + extension;
+    const stamp = recordingFileStampRef.current || meetingFileStamp();
+    const fileName = 'ABBA_Meeting_' + stamp + '_Part' + partNumber + '.' + extension;
     // Snapshot catatan untuk file pendamping .abba.json.
     const recordingMeeting = meetingsRef.current.find((item) => item.id === meetingId);
     const meetingSnapshot = {
@@ -3529,6 +3547,12 @@ export default function App() {
     };
     // Tulis ke folder lokal SEGERA, sebelum proses async lain yang berisiko error.
     await saveRecordingSilently(activeDirHandleRef.current, blob, fileName, meetingSnapshot);
+    // Rotasi per jam: bagian antara (Part 1..N-1) hanya disimpan ke disk, tanpa
+    // transkripsi/arsip browser, agar memori tetap rendah.
+    if (!isFinal) {
+      updateMeeting(meetingId, { audio_file_name: fileName, audio_mime_type: blob.type });
+      return;
+    }
     // Simpan ke ref lebih dulu supaya transkripsi tetap bisa berjalan meski
     // penulisan IndexedDB gagal (mode privat, kuota penuh, WebView ketat).
     activeAudioBlobRef.current = { meetingId, blob };
@@ -3920,6 +3944,10 @@ export default function App() {
   const stopRecording = () => {
     stopLiveFallback();
     stopLiveRecognition();
+    if (partRotationTimerRef.current !== null) {
+      window.clearTimeout(partRotationTimerRef.current);
+      partRotationTimerRef.current = null;
+    }
     mediaRecorderRef.current?.stop();
     mediaRecorderRef.current = null;
     systemStreamRef.current?.getTracks().forEach((track) => track.stop());
@@ -3996,6 +4024,9 @@ export default function App() {
       liveUtteranceStartRef.current = null;
       recordingMeetingIdRef.current = meetingId;
       recordingStartedAtRef.current = Date.now();
+      recordingFileStampRef.current = meetingFileStamp();
+      recordingPartRef.current = 1;
+      setRecordingPart(1);
       setAuditFindings([]);
       let stream: MediaStream = micStream;
       let systemStream: MediaStream | null = null;
@@ -4060,8 +4091,44 @@ export default function App() {
       recorder.onstop = () => {
         const chunks = audioChunksRef.current;
         audioChunksRef.current = [];
-        void finishRecording(chunks, space, meetingId);
+        void finishRecording(chunks, space, meetingId, recordingPartRef.current, true);
       };
+      const rotatePart = () => {
+        if (recordingMeetingIdRef.current !== meetingId) return;
+        const oldRecorder = mediaRecorderRef.current;
+        const oldChunks = audioChunksRef.current;
+        const oldPart = recordingPartRef.current;
+        const nextPart = oldPart + 1;
+        if (!oldRecorder || oldRecorder.state === 'inactive') return;
+        // Buat MediaRecorder baru di atas stream yang sama, langsung start.
+        const nextRecorder = new MediaRecorder(stream, {
+          ...(mimeType ? { mimeType } : {}),
+          audioBitsPerSecond: 128000
+        });
+        audioChunksRef.current = [];
+        recordingPartRef.current = nextPart;
+        setRecordingPart(nextPart);
+        mediaRecorderRef.current = nextRecorder;
+        nextRecorder.ondataavailable = (event) => {
+          if (event.data.size > 0) audioChunksRef.current.push(event.data);
+        };
+        nextRecorder.onstop = () => {
+          const chunks = audioChunksRef.current;
+          audioChunksRef.current = [];
+          void finishRecording(chunks, space, meetingId, recordingPartRef.current, true);
+        };
+        nextRecorder.start(1000);
+        // Hentikan recorder lama -> simpan Part lama secara diam-diam.
+        oldRecorder.onstop = () => {
+          void finishRecording(oldChunks, space, meetingId, oldPart, false);
+        };
+        try { oldRecorder.stop(); } catch (error) { console.warn('Rotasi recorder gagal:', error); }
+        // Jadwalkan rotasi berikutnya.
+        if (partRotationTimerRef.current !== null) window.clearTimeout(partRotationTimerRef.current);
+        partRotationTimerRef.current = window.setTimeout(rotatePart, 3600000);
+      };
+      if (partRotationTimerRef.current !== null) window.clearTimeout(partRotationTimerRef.current);
+      partRotationTimerRef.current = window.setTimeout(rotatePart, 3600000);
       recorder.start(1000);
       setRecordingError('');
       setRecordingSeconds(0);
@@ -5244,6 +5311,9 @@ export default function App() {
                       <div className={`timer-display ${isRecording ? 'pulse-timer' : ''}`}>
                         {formatAudioTimestamp(recordingSeconds)}
                       </div>
+                      {isRecording && (
+                        <span className="recording-part-badge">Part {recordingPart} • Auto-save tiap 60 mnt</span>
+                      )}
                       <div
                         className={`spectrum-bars ${isRecording ? 'is-live' : ''}`}
                         ref={spectrumRef}
@@ -5280,16 +5350,6 @@ export default function App() {
                       onClick={() => void syncAudioTranscript()}
                     >
                       <Volume2 size={14} /> {isSyncingAudio ? `Memproses Transkrip • ${syncProgress}%` : t('syncAudio')}
-                    </button>
-                    <button
-                      type="button"
-                      className={'folder-local-button' + (outputFolderHandle ? ' is-active' : '')}
-                      onClick={() => void handlePickOutputFolder()}
-                      title={outputFolderHandle
-                        ? 'Auto-save senyap ke folder ' + outputFolderHandle.name
-                        : 'Pilih folder lokal untuk auto-save rekaman (Chrome/Edge desktop)'}
-                    >
-                      📁 {outputFolderHandle ? outputFolderHandle.name : 'Folder Lokal'}
                     </button>
                     <label
                       className={`live-caption-toggle ${liveCaptionEnabled ? 'is-on' : ''}`}
@@ -5515,38 +5575,6 @@ export default function App() {
                           {t('editMode')}
                         </button>
                       </div>
-                      {ambiguousSegments.length > 0 && (
-                        <div className="transcript-ambiguity-wrap">
-                          <button
-                            type="button"
-                            className="transcript-ambiguity-trigger"
-                            onClick={() => setShowAmbiguities((open) => !open)}
-                            aria-expanded={showAmbiguities}
-                          >
-                            {t('ambiguousParts')} ({ambiguousSegments.length})
-                            {showAmbiguities ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-                          </button>
-                          {showAmbiguities && (
-                            <div className="transcript-ambiguity-menu">
-                              <strong>{t('ambiguousList')}</strong>
-                              {ambiguousSegments.map((segment, index) => (
-                                <button
-                                  type="button"
-                                  key={segment.id}
-                                  className="ambiguity-item-text"
-                                  onClick={() => {
-                                    setCorrectionSegmentId(segment.id);
-                                    setCorrectionDraft(segment.text);
-                                    setShowAmbiguities(false);
-                                  }}
-                                >
-                                  <span className="ambiguity-item-index">{index + 1}</span> {segment.text}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      )}
                       <button
                         type="button"
                         className="btn-correct-transcript"
@@ -5684,19 +5712,6 @@ export default function App() {
                     </div>
                   )}
 
-                  {segments.length > 0 && (
-                    <div className="transcript-quick-actions">
-                      <button
-                        type="button"
-                        className="action-pill pill-primary"
-                        disabled={isGeneratingNotes}
-                        onClick={() => void generateNotes()}
-                      >
-                        <Sparkles size={13} /> {isGeneratingNotes ? t('analyzing') : 'Lanjut Sintesis Intel'}
-                      </button>
-                      <span>Ubah transkrip ini menjadi Ringkasan Eksekutif, Poin Pembahasan, dan Tindak Lanjut.</span>
-                    </div>
-                  )}
                 </div>
               </div>
 
