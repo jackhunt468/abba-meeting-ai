@@ -270,7 +270,16 @@ const translations = {
     transcriptSub: 'Segmen terbaru selalu terlihat \u2014 auto-scroll halus saat merekam',
     notesSub: 'Ringkasan eksekutif, poin pembahasan, dan tindak lanjut',
     recordSystemAudio: 'Rekam Suara Sistem / Speaker Keluar',
-    latestBadge: 'TERBARU'
+    latestBadge: 'TERBARU',
+    localSaveBadgePending: 'Aktifkan Folder Simpan (Wajib)',
+    localSaveBadgeReady: 'Simpan Lokal',
+    recentMeetings: 'RIWAYAT RAPAT TERKINI',
+    recentMeetingsEmpty: 'Belum ada rapat lain.',
+    segmentUnit: 'segmen',
+    intelPreviewPending: 'Belum dikompilasi — hasil sintesis akan tampil di sini.',
+    viewerCardTitle: 'Mode Viewer',
+    viewerCardReady: 'Siap salin',
+    viewerCardCreate: 'Buat Kode Viewer'
   },
   en: {
     settings: 'Settings',
@@ -427,7 +436,16 @@ const translations = {
     transcriptSub: 'Newest segments always visible \u2014 smooth auto-scroll while recording',
     notesSub: 'Executive summary, key points, and action items',
     recordSystemAudio: 'Record System / Speaker Output',
-    latestBadge: 'LATEST'
+    latestBadge: 'LATEST',
+    localSaveBadgePending: 'Activate Save Folder (Required)',
+    localSaveBadgeReady: 'Local Save',
+    recentMeetings: 'RECENT MEETINGS',
+    recentMeetingsEmpty: 'No other meetings yet.',
+    segmentUnit: 'segments',
+    intelPreviewPending: 'Not compiled yet — synthesis will appear here.',
+    viewerCardTitle: 'Viewer Mode',
+    viewerCardReady: 'Ready to copy',
+    viewerCardCreate: 'Create Viewer Code'
   }
 } as const;
 
@@ -4877,8 +4895,8 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="workspace-column">
-                <div className="notula-box">
+              <div className="workspace-column ws-col-right">
+                <div className="notula-box ws-intel-panel">
                   <div className="notula-header">
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                       <FileText size={16} color="#38bdf8" />
@@ -5149,43 +5167,26 @@ export default function App() {
               </div>
             </div>
 
-            <div className="grid-workspace">
-              <div className="workspace-column">
-                <section className={'local-save-panel ' + (localSaveReady ? 'is-ready' : 'is-pending')} aria-label={t('localSaveTitle')}>
-                  <header className="panel-head local-save-head">
-                    <span className="panel-head-icon" aria-hidden="true">💾</span>
-                    <div className="panel-head-text">
-                      <h4>{t('localSaveTitle')}</h4>
-                      <p>{t('localSaveSub')}</p>
-                    </div>
-                    {localSaveReady ? (
-                      <span className="local-save-badge is-ready" role="status">
-                        ✅ Penyimpanan Lokal Aktif: {outputFolderHandle ? outputFolderHandle.name : t('localSaveAutoName')}
-                      </span>
-                    ) : (
-                      <span className="local-save-badge is-pending" role="status">
-                        ⚠️ {t('localSaveRequired')}
-                      </span>
-                    )}
-                  </header>
-                  <p className="local-save-desc">
-                    {localSaveReady
-                      ? t('localSaveDescReady')
-                      : isDirectoryPickerSupported()
-                        ? t('localSaveDescPending')
-                        : t('localSaveDescAuto')}
-                  </p>
-                  <button
-                    type="button"
-                    className="local-save-activate"
-                    onClick={() => void handlePickOutputFolder()}
-                    disabled={isRecording}
-                  >
-                    {outputFolderHandle ? '📁 ' + outputFolderHandle.name + ' — ' + (language === 'id' ? 'Ubah Folder' : 'Change Folder') : '💾 ' + t('localSaveActivate')}
-                  </button>
-                </section>
-
+            <div className="grid-workspace workspace-grid-2col">
+              <div className="workspace-column ws-col-left">
                 <div className="recorder-box">
+                <button
+                  type="button"
+                  className={'local-save-badge-btn ' + (localSaveReady ? 'is-ready' : 'is-pending')}
+                  onClick={() => void handlePickOutputFolder()}
+                  disabled={isRecording}
+                  title={localSaveReady
+                    ? (t('localSaveDescReady') + (outputFolderHandle ? ' (' + outputFolderHandle.name + ')' : ''))
+                    : !isDirectoryPickerSupported()
+                      ? t('localSaveDescAuto')
+                      : t('localSaveDescPending')}
+                  aria-label={(localSaveReady ? t('localSaveBadgeReady') : t('localSaveBadgePending')) + (outputFolderHandle ? ': ' + outputFolderHandle.name : '')}
+                >
+                  {localSaveReady
+                    ? '✅ ' + t('localSaveBadgeReady') + ': ' + (outputFolderHandle ? outputFolderHandle.name : t('localSaveAutoName'))
+                    : '⚠️ 💾 ' + t('localSaveBadgePending')}
+                </button>
+
                   <div className="recorder-header panel-head">
                     <span className="panel-head-icon" aria-hidden="true"><Mic size={15} /></span>
                     <div className="panel-head-text">
@@ -5443,7 +5444,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="transcript-box">
+                <div className="transcript-box ws-transcript-fill">
                   <div className="transcript-header">
                     <div className="transcript-heading">
                       <span className="transcript-label"><FileText size={15} /> {t('transcript')}</span>
@@ -5739,14 +5740,86 @@ export default function App() {
                       )}
                     </div>
                   ) : (
-                    <div className="empty-notula">
-                      <div className="empty-icon-circle">
-                        <Sparkles size={28} color="#38bdf8" />
+                    <div className="empty-notula ws-intel-preview">
+                      <div className="ws-intel-preview-head">
+                        <Sparkles size={16} color="#38bdf8" aria-hidden="true" />
+                        <h5>{t('noNotes')}</h5>
                       </div>
-                      <h5>{t('noNotes')}</h5>
+                      <p className="ws-intel-preview-hint">{t('intelPreviewPending')}</p>
+                      <div className="ws-intel-preview-grid" aria-hidden="true">
+                        <span>{t('executiveSummary')}</span>
+                        <span>{t('keyPoints')}</span>
+                        <span>{t('actionItems')}</span>
+                      </div>
                     </div>
                   )}
                 </div>
+
+                <section className="ws-viewer-card" aria-label={t('viewerCardTitle')}>
+                  <span className="ws-viewer-card-label">{t('viewerCardTitle')}</span>
+                  {selectedMeeting.viewer_code ? (
+                    <>
+                      <code className="ws-viewer-code">{selectedMeeting.viewer_code}</code>
+                      <button
+                        type="button"
+                        className="ws-viewer-copy"
+                        onClick={() => void copyGeneratedToken(selectedMeeting.viewer_code ?? '')}
+                        title={t('viewerCardReady')}
+                      >
+                        <Copy size={13} /> {t('copyText')}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="ws-viewer-copy"
+                      onClick={ensureViewerCode}
+                    >
+                      <Plus size={13} /> {t('viewerCardCreate')}
+                    </button>
+                  )}
+                </section>
+
+                <section className="ws-recent-panel" aria-label={t('recentMeetings')}>
+                  <div className="ws-recent-head">
+                    <h4>🗂️ {t('recentMeetings')}</h4>
+                    <button
+                      type="button"
+                      className="ws-recent-back"
+                      onClick={() => setSelectedMeetingId(null)}
+                    >
+                      {t('meetingList')} ↗
+                    </button>
+                  </div>
+                  {sortMeetingsDesc(meetings).filter((meeting) => meeting.id !== selectedMeeting.id).slice(0, 5).length === 0 ? (
+                    <p className="ws-recent-empty">{t('recentMeetingsEmpty')}</p>
+                  ) : (
+                    <ul className="ws-recent-list">
+                      {sortMeetingsDesc(meetings).filter((meeting) => meeting.id !== selectedMeeting.id).slice(0, 5).map((meeting, meetingIndex) => {
+                        const segmentCount = meeting.transcript ? meeting.transcript.split(String.fromCharCode(10)).filter((line) => line.trim()).length : 0;
+                        const relative = formatRelativeTime(meeting.updatedAt ?? meeting.createdAt ?? meeting.meeting_date ?? '', language);
+                        return (
+                          <li key={meeting.id}>
+                            <button
+                              type="button"
+                              className={'ws-recent-card' + (meetingIndex === 0 ? ' is-latest' : '')}
+                              onClick={() => openMeetingDetail(meeting)}
+                              title={meeting.title}
+                            >
+                              <span className="ws-recent-main">
+                                <span className="ws-recent-title">{meeting.title}</span>
+                                <span className="ws-recent-meta">
+                                  {segmentCount} {t('segmentUnit')}{relative ? ' · ' + relative : ''}
+                                </span>
+                              </span>
+                              {meetingIndex === 0 && <span className="latest-badge">{t('latestBadge')}</span>}
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </section>
               </div>
             </div>
           </div>

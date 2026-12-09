@@ -5006,3 +5006,244 @@
 
 /* Toggle suara sistem sejajar Live Caption */
 .recorder-controls { flex-wrap: wrap; gap: 8px; align-items: center; }
+
+/* ============================================================================
+   GRID ARSITEKTUR PADAT 2 KOLOM (di akhir agar menang cascade)
+   Desktop >=1024px: 1.2fr 1fr, tinggi penuh viewport tanpa ruang mati.
+   Mobile <1024px: 1 kolom vertikal, tombol sentuh min 40px, tanpa h-scroll.
+   ============================================================================ */
+.workspace-grid-2col {
+  grid-template-columns: 1.2fr 1fr;
+  gap: 16px;
+  align-items: stretch;
+  min-height: calc(100vh - 76px);
+}
+.ws-col-left, .ws-col-right {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  min-width: 0;
+}
+.ws-col-left .recorder-box,
+.ws-col-right .ws-intel-panel,
+.ws-col-right .ws-viewer-card,
+.ws-col-right .ws-recent-panel {
+  border: 1px solid rgba(56, 189, 248, 0.16);
+  background: linear-gradient(145deg, rgba(15, 23, 42, 0.88), rgba(11, 18, 32, 0.92));
+  border-radius: 14px;
+  padding: 14px 16px;
+}
+.ws-col-left .recorder-box { flex: 0 0 auto; }
+.ws-col-left .upload-material-box {
+  flex: 0 0 auto;
+  min-height: 42px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 6px 12px;
+  border: 1px solid rgba(56, 189, 248, 0.16);
+  border-radius: 12px;
+  background: rgba(15, 23, 42, 0.72);
+}
+.ws-transcript-fill {
+  flex: 1 1 auto;
+  min-height: 320px;
+  display: flex;
+  flex-direction: column;
+}
+.ws-transcript-fill .transcript-review-list,
+.ws-transcript-fill .transcript-edit-wrap {
+  flex: 1 1 auto;
+  min-height: 320px;
+  max-height: none;
+  overflow-y: auto;
+}
+/* LIVE SPEECH maks 2 baris */
+.ws-transcript-fill .transcript-live-text,
+.workspace-column .transcript-live-dock .transcript-live-text {
+  max-height: 54px;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+/* Badge-button Save Lokal 34px di header Voice Stream — menggantikan panel besar */
+.local-save-badge-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  max-width: 100%;
+  margin: 0 0 10px;
+  padding: 0 14px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.local-save-badge-btn.is-pending {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(245, 158, 11, 0.65);
+  box-shadow: 0 0 16px rgba(245, 158, 11, 0.22);
+}
+.local-save-badge-btn.is-ready {
+  color: #a7f3d0;
+  background: rgba(16, 185, 129, 0.18);
+  border: 1px solid rgba(16, 185, 129, 0.60);
+  box-shadow: 0 0 16px rgba(16, 185, 129, 0.20);
+}
+.local-save-badge-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.local-save-badge-btn:hover:not(:disabled) { filter: brightness(1.12); }
+
+/* Intelligence Brief kompak saat belum dikompilasi */
+.ws-intel-preview { text-align: left; }
+.ws-intel-preview-head { display: flex; align-items: center; gap: 8px; }
+.ws-intel-preview-head h5 { margin: 0; color: #F1F5F9; font-size: 0.88rem; line-height: 1.45; }
+.ws-intel-preview-hint { margin: 6px 0 10px; color: #94A3B8; font-size: 0.8rem; line-height: 1.55; }
+.ws-intel-preview-grid { display: flex; flex-wrap: wrap; gap: 6px; }
+.ws-intel-preview-grid span {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  background: rgba(56, 189, 248, 0.08);
+  color: #7dd3fc;
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* Kartu Mode Viewer siap salin */
+.ws-viewer-card {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ws-viewer-card-label {
+  color: #F1F5F9;
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+.ws-viewer-code {
+  padding: 5px 12px;
+  border-radius: 8px;
+  border: 1px dashed rgba(52, 211, 153, 0.55);
+  background: rgba(16, 185, 129, 0.10);
+  color: #a7f3d0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.95rem;
+  font-weight: 800;
+  letter-spacing: 0.18em;
+}
+.ws-viewer-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(52, 211, 153, 0.5);
+  background: rgba(16, 185, 129, 0.14);
+  color: #d1fae5;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.ws-viewer-copy:hover { background: rgba(16, 185, 129, 0.24); }
+
+/* Widget RIWAYAT RAPAT TERKINI — 4-5 kartu ramping, terbaru di atas */
+.ws-recent-panel { flex: 1 1 auto; display: flex; flex-direction: column; }
+.ws-recent-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid rgba(56, 189, 248, 0.16);
+}
+.ws-recent-head h4 {
+  margin: 0;
+  color: #F1F5F9;
+  font-size: 0.78rem;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+.ws-recent-back {
+  border: 0;
+  background: transparent;
+  color: #7dd3fc;
+  font-size: 0.74rem;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 4px 2px;
+  white-space: nowrap;
+}
+.ws-recent-back:hover { color: #bae6fd; text-decoration: underline; }
+.ws-recent-empty { margin: 0; color: #94A3B8; font-size: 0.84rem; }
+.ws-recent-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 7px; }
+.ws-recent-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 46px;
+  padding: 8px 12px;
+  border-radius: 11px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(15, 23, 42, 0.62);
+  color: #F1F5F9;
+  text-align: left;
+  cursor: pointer;
+}
+.ws-recent-card:hover { border-color: rgba(56, 189, 248, 0.5); background: rgba(56, 189, 248, 0.08); }
+.ws-recent-card.is-latest { border-color: rgba(16, 185, 129, 0.55); }
+.ws-recent-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1 1 auto; }
+.ws-recent-title {
+  font-size: 0.86rem;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ws-recent-meta { color: #94A3B8; font-size: 0.74rem; }
+
+/* Seluruh workspace tidak boleh menimbulkan scroll horizontal */
+.grid-workspace, .ws-col-left, .ws-col-right, .detail-shell, .modern-root { max-width: 100%; }
+.ws-col-left *, .ws-col-right * { max-width: 100%; box-sizing: border-box; }
+
+/* Tablet / HP: 1 kolom vertikal rapi, sentuh min 40px */
+@media (max-width: 1023px) {
+  .workspace-grid-2col {
+    grid-template-columns: 1fr;
+    min-height: 0;
+  }
+  .ws-transcript-fill { min-height: 0; }
+  .ws-transcript-fill .transcript-review-list,
+  .ws-transcript-fill .transcript-edit-wrap { min-height: 320px; }
+  .local-save-badge-btn { min-height: 40px; height: auto; padding-top: 8px; padding-bottom: 8px; white-space: normal; text-align: center; }
+  .ws-viewer-copy { min-height: 40px; }
+  .ws-recent-card { min-height: 48px; }
+  .ws-col-left .recorder-box .recorder-controls button,
+  .ws-col-left .recorder-box .recorder-controls label { min-height: 40px; }
+}
+@media (max-width: 480px) {
+  .ws-col-left .recorder-box,
+  .ws-col-right .ws-intel-panel,
+  .ws-col-right .ws-viewer-card,
+  .ws-col-right .ws-recent-panel { padding: 12px; }
+  .local-save-badge-btn { width: 100%; }
+}
