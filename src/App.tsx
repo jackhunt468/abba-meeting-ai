@@ -2392,6 +2392,9 @@ export default function App() {
   const ingestAbortRef = useRef<AbortController | null>(null);
   const meetingsRef = useRef<Meeting[]>([]);
   const outputFolderRef = useRef<OutputDirectoryHandle | null>(null);
+  // Handle folder yang langsung dipegang di memori agar penulisan file tetap
+  // berjalan meski permission dari IndexedDB kadaluarsa.
+  const activeDirHandleRef = useRef<OutputDirectoryHandle | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const recordingStartingRef = useRef(false);
   const micPermissionRef = useRef<'unknown' | 'granted' | 'denied' | 'prompt'>('unknown');
@@ -2418,7 +2421,12 @@ export default function App() {
 
   useEffect(() => {
     outputFolderRef.current = outputFolderHandle;
+    if (outputFolderHandle) activeDirHandleRef.current = outputFolderHandle;
   }, [outputFolderHandle]);
+
+  useEffect(() => {
+    activeDirHandleRef.current = outputFolderRef.current;
+  }, []);
 
   // Pulihkan DirectoryHandle dari IndexedDB: izin yang sudah pernah diberikan
   // tetap berlaku sehingga rekaman berikutnya tersimpan tanpa dialog apa pun.
@@ -2428,6 +2436,7 @@ export default function App() {
       .then((handle) => {
         if (!active || !handle) return;
         outputFolderRef.current = handle;
+        activeDirHandleRef.current = handle;
         setOutputFolderHandle(handle);
       })
       .catch((error) => console.warn('Folder lokal tersimpan tidak dapat dipulihkan:', error));
@@ -3438,31 +3447,33 @@ export default function App() {
     return null;
   };
 
-  // Auto-save senyap: menulis ke folder terpilih HANYA bila izin readwrite sudah
-  // pernah diberikan. Tidak pernah meminta izin dan tidak pernah memicu dialog Save As.
+  // Auto-save senyap: menulis ke folder terpilih TANPA meminta izin ulang (sudah
+  // diberikan saat klik "Tangkap Suara"). Tidak pernah memicu dialog Save As.
   const saveRecordingSilently = async (
+    handle: OutputDirectoryHandle | null,
+    audioBlob: Blob,
     fileName: string,
-    blob: Blob,
-    sidecarJson?: string
+    meetingSnapshot?: unknown
   ): Promise<string | null> => {
-    const handle = outputFolderRef.current;
-    if (!handle || !isDirectoryPickerSupported()) return null;
+    const targetHandle = handle ?? activeDirHandleRef.current ?? outputFolderRef.current;
+    if (!targetHandle || !isDirectoryPickerSupported()) {
+      const message = 'Folder simpan lokal belum aktif. Klik badge "Simpan Lokal" untuk menyegarkan izin folder.';
+      pushToast('⚠️ ' + message, 'warning');
+      return null;
+    }
     try {
-      let permission = 'granted';
-      if (handle.requestPermission) {
-        permission = await handle.requestPermission({ mode: 'readwrite' });
-      } else if (handle.queryPermission) {
-        permission = await handle.queryPermission({ mode: 'readwrite' });
-      }
-      if (permission !== 'granted') return null;
-      await writeFileToDirectory(handle, fileName, blob);
-      if (sidecarJson) {
+      // JANGAN panggil requestPermission() di sini — sudah tidak ada user gesture.
+      await writeFileToDirectory(targetHandle, fileName, audioBlob);
+      if (meetingSnapshot !== undefined) {
         const sidecarName = fileName.replace(/\.[^.]+$/, '') + '.abba.json';
-        await writeFileToDirectory(handle, sidecarName, sidecarJson);
+        await writeFileToDirectory(targetHandle, sidecarName, JSON.stringify(meetingSnapshot, null, 2));
       }
-      return handle.name;
+      pushToast('✅ File tersimpan di folder ' + targetHandle.name + ': ' + fileName, 'success');
+      return targetHandle.name;
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error ?? 'gagal menulis file');
       console.error('Auto-save rekaman ke folder gagal:', error);
+      pushToast('⚠️ Gagal menyimpan ke folder lokal: ' + message + '. Klik badge "Simpan Lokal" untuk menyegarkan izin folder.', 'warning');
       return null;
     }
   };
@@ -3481,13 +3492,43 @@ export default function App() {
     if (!isMp4Audio) {
       try {
         const mp3 = await encodeBlobToMp3(rawBlob);
-        if (mp3.size > 0) blob = mp3;
+        if (mp3 && mp3.size > 0) blob = mp3;
       } catch (error) {
         console.error('[ABBA] Konversi audio gagal, rekaman asli tetap disimpan:', error);
+        blob = rawBlob;
       }
+    }
+    if (!blob || blob.size === 0) {
+      blob = rawBlob;
+    }
+    if (!blob || blob.size === 0) {
+      pushToast('Rekaman kosong: mikrofon tidak mengirim audio. Periksa izin mikrofon lalu coba lagi.', 'warning');
+      return;
     }
     const extension = getAudioExtensionFromBlob(blob);
     const fileName = 'ABBA_Meeting_' + meetingFileStamp() + '.' + extension;
+    // Snapshot catatan untuk file pendamping .abba.json.
+    const recordingMeeting = meetingsRef.current.find((item) => item.id === meetingId);
+    const meetingSnapshot = {
+      format: 'abba-meeting-recording',
+      version: 1,
+      meetingId,
+      title: recordingMeeting?.title ?? '',
+      description: recordingMeeting?.description ?? '',
+      meeting_date: recordingMeeting?.meeting_date ?? new Date().toISOString(),
+      status: recordingMeeting?.status ?? 'draft',
+      viewer_code: recordingMeeting?.viewer_code ?? null,
+      transcript: recordingMeeting?.transcript ?? '',
+      executive_summary: recordingMeeting?.executive_summary ?? '',
+      key_points: recordingMeeting?.key_points ?? [],
+      action_items: recordingMeeting?.action_items ?? [],
+      audio_file_name: fileName,
+      audio_mime_type: blob.type,
+      live_caption: (liveFinalRef.current ?? '').trim(),
+      saved_at: new Date().toISOString()
+    };
+    // Tulis ke folder lokal SEGERA, sebelum proses async lain yang berisiko error.
+    await saveRecordingSilently(activeDirHandleRef.current, blob, fileName, meetingSnapshot);
     // Simpan ke ref lebih dulu supaya transkripsi tetap bisa berjalan meski
     // penulisan IndexedDB gagal (mode privat, kuota penuh, WebView ketat).
     activeAudioBlobRef.current = { meetingId, blob };
@@ -3525,35 +3566,11 @@ export default function App() {
     updateMeeting(meetingId, { audio_file_name: fileName, audio_mime_type: blob.type });
     setAudioVersion((version) => version + 1);
     void refreshStorageEstimate();
-    // 3) Auto-save senyap ke folder yang izinnya sudah diberikan: tanpa dialog.
-    const recordingMeeting = meetingsRef.current.find((item) => item.id === meetingId);
-    const sidecarJson = JSON.stringify({
-      format: 'abba-meeting-recording',
-      version: 1,
-      meetingId,
-      title: recordingMeeting?.title ?? '',
-      description: recordingMeeting?.description ?? '',
-      meeting_date: recordingMeeting?.meeting_date ?? new Date().toISOString(),
-      status: recordingMeeting?.status ?? 'draft',
-      viewer_code: recordingMeeting?.viewer_code ?? null,
-      transcript: recordingMeeting?.transcript ?? '',
-      executive_summary: recordingMeeting?.executive_summary ?? '',
-      key_points: recordingMeeting?.key_points ?? [],
-      action_items: recordingMeeting?.action_items ?? [],
-      audio_file_name: fileName,
-      audio_mime_type: blob.type,
-      live_caption: (liveFinalRef.current ?? '').trim(),
-      saved_at: new Date().toISOString()
-    }, null, 2);
-    const folderName = await saveRecordingSilently(fileName, blob, sidecarJson);
-    if (folderName) {
-      pushToast('✅ Tersimpan ke folder ' + folderName + ': ' + fileName, 'success');
-    } else if (outputFolderHandle && isDirectoryPickerSupported()) {
-      pushToast('❌ Gagal menulis ke folder lokal. Periksa izin tulis folder lalu coba lagi.', 'error');
-      if (storedInBrowser) pushToast('Rekaman tersimpan di arsip browser. Ekspor manual lewat "Ekspor Audio (.m4a)".', 'warning');
-    } else if (storedInBrowser) {
+    // 3) Auto-save ke folder lokal sudah dijalankan lebih awal. Di sini hanya
+    //    beri info cadangan bila tidak ada folder aktif.
+    if (!activeDirHandleRef.current && storedInBrowser) {
       pushToast('Rekaman tersimpan di arsip browser. Ekspor manual lewat "Ekspor Audio (.m4a)".', 'success');
-    } else {
+    } else if (!activeDirHandleRef.current && !storedInBrowser) {
       pushToast(t('storageFullToast'), 'warning');
     }
 
@@ -3940,17 +3957,28 @@ export default function App() {
         setRecordingError('Aktifkan penyimpanan lokal terlebih dahulu.');
         return;
       }
-      // Pastikan izin tulis folder benar-benar aktif dalam event klik user.
-      if (outputFolderHandle?.requestPermission) {
-        try {
-          const permission = await outputFolderHandle.requestPermission({ mode: 'readwrite' });
-          if (permission !== 'granted') {
+      // Pastikan izin tulis folder benar-benar aktif dalam event klik user (sinkron).
+      const folderHandle = activeDirHandleRef.current ?? outputFolderHandle;
+      if (folderHandle) {
+        activeDirHandleRef.current = folderHandle;
+        outputFolderRef.current = folderHandle;
+        if (folderHandle.requestPermission) {
+          try {
+            const permission = await folderHandle.requestPermission({ mode: 'readwrite' });
+            if (permission !== 'granted') {
+              setRecordingError('Izin tulis folder lokal tidak diberikan.');
+              return;
+            }
+            activeDirHandleRef.current = folderHandle;
+          } catch (error) {
+            console.warn('Permintaan izin folder lokal gagal:', error);
             setRecordingError('Izin tulis folder lokal tidak diberikan.');
             return;
           }
-        } catch (error) {
-          console.warn('Permintaan izin folder lokal gagal:', error);
         }
+      } else if (isDirectoryPickerSupported()) {
+        setRecordingError('Aktifkan penyimpanan lokal terlebih dahulu.');
+        return;
       }
       // Satu-satunya pemanggilan getUserMedia per sesi rekaman: mikrofon diperkuat.
       const micStream = reusableStream ?? await navigator.mediaDevices.getUserMedia({
@@ -4653,6 +4681,7 @@ export default function App() {
         return;
       }
       outputFolderRef.current = handle;
+      activeDirHandleRef.current = handle;
       setOutputFolderHandle(handle);
       await saveDirectoryHandle(handle).catch((error) => {
         console.warn('Folder lokal tidak dapat dipersistenkan:', error);

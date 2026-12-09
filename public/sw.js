@@ -1,4 +1,4 @@
-const CACHE_NAME = 'abba-smart-meeting-v2';
+const CACHE_NAME = 'abba-smart-meeting-v2.0.5';
 const APP_SHELL = [
   '/',
   '/index.html',
