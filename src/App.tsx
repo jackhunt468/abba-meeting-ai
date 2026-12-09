@@ -162,7 +162,7 @@ const translations = {
     processing: 'Memproses...',
     waiting: 'Menunggu',
     transcript: 'NEURAL TRANSCRIPT',
-    reviewMode: 'Audit Sinyal',
+    reviewMode: 'Transkrip',
     editMode: 'Editor Manual',
     verifyTranscript: '✓ Sinyal Terverifikasi',
     ambiguousParts: 'Anomali Teks',
@@ -328,7 +328,7 @@ const translations = {
     processing: 'Processing...',
     waiting: 'Waiting',
     transcript: 'NEURAL_DECODE',
-    reviewMode: 'SIGNAL_AUDIT',
+    reviewMode: 'TRANSCRIPT',
     editMode: 'RAW_EDITOR',
     verifyTranscript: '✓ VERIFIED',
     ambiguousParts: 'ANOMALIES',
@@ -3446,9 +3446,14 @@ export default function App() {
     sidecarJson?: string
   ): Promise<string | null> => {
     const handle = outputFolderRef.current;
-    if (!handle || !isDirectoryPickerSupported() || !handle.queryPermission) return null;
+    if (!handle || !isDirectoryPickerSupported()) return null;
     try {
-      const permission = await handle.queryPermission({ mode: 'readwrite' });
+      let permission = 'granted';
+      if (handle.requestPermission) {
+        permission = await handle.requestPermission({ mode: 'readwrite' });
+      } else if (handle.queryPermission) {
+        permission = await handle.queryPermission({ mode: 'readwrite' });
+      }
       if (permission !== 'granted') return null;
       await writeFileToDirectory(handle, fileName, blob);
       if (sidecarJson) {
@@ -3541,11 +3546,13 @@ export default function App() {
       saved_at: new Date().toISOString()
     }, null, 2);
     const folderName = await saveRecordingSilently(fileName, blob, sidecarJson);
-    const savedLabel = 'Rekaman .' + extension + ' (' + formatFileSize(blob.size) + ')';
     if (folderName) {
-      pushToast(savedLabel + ' tersimpan otomatis di folder ' + folderName + ' dan arsip browser.', 'success');
+      pushToast('✅ Tersimpan ke folder ' + folderName + ': ' + fileName, 'success');
+    } else if (outputFolderHandle && isDirectoryPickerSupported()) {
+      pushToast('❌ Gagal menulis ke folder lokal. Periksa izin tulis folder lalu coba lagi.', 'error');
+      if (storedInBrowser) pushToast('Rekaman tersimpan di arsip browser. Ekspor manual lewat "Ekspor Audio (.m4a)".', 'warning');
     } else if (storedInBrowser) {
-      pushToast(savedLabel + ' tersimpan otomatis di arsip browser. Ekspor manual lewat "Ekspor Audio (.m4a)".', 'success');
+      pushToast('Rekaman tersimpan di arsip browser. Ekspor manual lewat "Ekspor Audio (.m4a)".', 'success');
     } else {
       pushToast(t('storageFullToast'), 'warning');
     }
@@ -3932,6 +3939,18 @@ export default function App() {
       if (!localSaveReady) {
         setRecordingError('Aktifkan penyimpanan lokal terlebih dahulu.');
         return;
+      }
+      // Pastikan izin tulis folder benar-benar aktif dalam event klik user.
+      if (outputFolderHandle?.requestPermission) {
+        try {
+          const permission = await outputFolderHandle.requestPermission({ mode: 'readwrite' });
+          if (permission !== 'granted') {
+            setRecordingError('Izin tulis folder lokal tidak diberikan.');
+            return;
+          }
+        } catch (error) {
+          console.warn('Permintaan izin folder lokal gagal:', error);
+        }
       }
       // Satu-satunya pemanggilan getUserMedia per sesi rekaman: mikrofon diperkuat.
       const micStream = reusableStream ?? await navigator.mediaDevices.getUserMedia({
@@ -5170,30 +5189,28 @@ export default function App() {
             <div className="grid-workspace workspace-grid-2col">
               <div className="workspace-column ws-col-left">
                 <div className="recorder-box">
-                <button
-                  type="button"
-                  className={'local-save-badge-btn ' + (localSaveReady ? 'is-ready' : 'is-pending')}
-                  onClick={() => void handlePickOutputFolder()}
-                  disabled={isRecording}
-                  title={localSaveReady
-                    ? (t('localSaveDescReady') + (outputFolderHandle ? ' (' + outputFolderHandle.name + ')' : ''))
-                    : !isDirectoryPickerSupported()
-                      ? t('localSaveDescAuto')
-                      : t('localSaveDescPending')}
-                  aria-label={(localSaveReady ? t('localSaveBadgeReady') : t('localSaveBadgePending')) + (outputFolderHandle ? ': ' + outputFolderHandle.name : '')}
-                >
-                  {localSaveReady
-                    ? '✅ ' + t('localSaveBadgeReady') + ': ' + (outputFolderHandle ? outputFolderHandle.name : t('localSaveAutoName'))
-                    : '⚠️ 💾 ' + t('localSaveBadgePending')}
-                </button>
-
                   <div className="recorder-header panel-head">
                     <span className="panel-head-icon" aria-hidden="true"><Mic size={15} /></span>
                     <div className="panel-head-text">
                       <span className={`live-dot ${isRecording ? 'is-active' : ''}`} />
                       <h4>{t('recorder')}</h4>
-                      <p>{t('recorderSub')}</p>
                     </div>
+                    <button
+                      type="button"
+                      className={'local-save-badge-btn ' + (localSaveReady ? 'is-ready' : 'is-pending')}
+                      onClick={() => void handlePickOutputFolder()}
+                      disabled={isRecording}
+                      title={localSaveReady
+                        ? (t('localSaveDescReady') + (outputFolderHandle ? ' (' + outputFolderHandle.name + ')' : ''))
+                        : !isDirectoryPickerSupported()
+                          ? t('localSaveDescAuto')
+                          : t('localSaveDescPending')}
+                      aria-label={(localSaveReady ? t('localSaveBadgeReady') : t('localSaveBadgePending')) + (outputFolderHandle ? ': ' + outputFolderHandle.name : '')}
+                    >
+                      {localSaveReady
+                        ? '✅ ' + t('localSaveBadgeReady') + ': ' + (outputFolderHandle ? outputFolderHandle.name : t('localSaveAutoName'))
+                        : '⚠️ ' + t('localSaveBadgePending')}
+                    </button>
                     <div className="timer-row">
                       <div className={`timer-display ${isRecording ? 'pulse-timer' : ''}`}>
                         {formatAudioTimestamp(recordingSeconds)}
@@ -5676,8 +5693,9 @@ export default function App() {
                       <button
                         type="button"
                         className="btn-sparkle"
-                        disabled={isGeneratingNotes}
+                        disabled={isGeneratingNotes || segments.length === 0}
                         onClick={() => void generateNotes()}
+                        title={segments.length === 0 ? 'Perlu minimal 1 segmen transkrip' : undefined}
                       >
                         <Sparkles size={13} /> {isGeneratingNotes ? t('analyzing') : t('summarize')}
                       </button>

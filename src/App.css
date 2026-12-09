@@ -422,6 +422,7 @@
   align-items: center;
   gap: 8px;
   margin-bottom: 1.25rem;
+  flex-wrap: wrap;
 }
 .notula-header h3 {
   margin: 0;
@@ -5016,7 +5017,9 @@
   grid-template-columns: 1.2fr 1fr;
   gap: 16px;
   align-items: stretch;
-  min-height: calc(100vh - 76px);
+  min-height: calc(100vh - 68px);
+  height: calc(100vh - 68px);
+  overflow: hidden;
 }
 .ws-col-left, .ws-col-right {
   display: flex;
@@ -5024,6 +5027,7 @@
   gap: 10px;
   min-height: 0;
   min-width: 0;
+  overflow: hidden;
 }
 .ws-col-left .recorder-box,
 .ws-col-right .ws-intel-panel,
@@ -5035,6 +5039,9 @@
   padding: 14px 16px;
 }
 .ws-col-left .recorder-box { flex: 0 0 auto; }
+.ws-col-right .notula-box { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.ws-col-right .notula-content, .ws-col-right .empty-notula { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+.ws-recent-panel { flex: 0 0 auto; max-height: 34%; overflow-y: auto; }
 .ws-col-left .upload-material-box {
   flex: 0 0 auto;
   min-height: 42px;
@@ -5048,16 +5055,18 @@
 }
 .ws-transcript-fill {
   flex: 1 1 auto;
-  min-height: 320px;
+  min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 .ws-transcript-fill .transcript-review-list,
 .ws-transcript-fill .transcript-edit-wrap {
   flex: 1 1 auto;
-  min-height: 320px;
+  min-height: 0;
   max-height: none;
   overflow-y: auto;
+  padding-right: 6px;
 }
 /* LIVE SPEECH maks 2 baris */
 .ws-transcript-fill .transcript-live-text,
@@ -5247,3 +5256,15 @@
   .ws-col-right .ws-recent-panel { padding: 12px; }
   .local-save-badge-btn { width: 100%; }
 }
+
+/* Compact Voice Stream 2 baris */
+.ws-col-left .recorder-box { padding: 10px 12px; text-align: left; }
+.ws-col-left .recorder-header { justify-content: flex-start; gap: 8px; flex-wrap: wrap; margin: 0; }
+.ws-col-left .recorder-header h4 { font-size: 0.85rem; }
+.ws-col-left .panel-head-text { display: flex; align-items: center; gap: 6px; }
+.ws-col-left .panel-head-text p { display: none; }
+.ws-col-left .timer-row { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.ws-col-left .timer-display { font-size: 1.25rem; margin: 0; }
+.ws-col-left .local-save-badge-btn { margin: 0; height: 30px; font-size: 0.72rem; }
+.ws-col-left .recorder-controls { justify-content: flex-start; gap: 6px; margin-top: 6px; }
+.ws-col-left .audio-player-wrap { margin-top: 6px; padding-top: 6px; }
