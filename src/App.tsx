@@ -256,7 +256,21 @@ const translations = {
     viewerAuthTitle: 'Mode Viewer',
     viewerAuthHelp: 'Hanya baca. Masukkan kode viewer yang diberikan pemilik rapat.',
     viewerEnter: 'Buka Mode Viewer',
-    viewerInvalid: 'Kode viewer tidak ditemukan. Periksa kembali kode dari pemilik rapat.'
+    viewerInvalid: 'Kode viewer tidak ditemukan. Periksa kembali kode dari pemilik rapat.',
+    localSaveTitle: 'SAVE PENYIMPANAN LOKAL',
+    localSaveSub: 'Tujuan simpan otomatis rekaman & notula \u2014 tanpa dialog Save As',
+    localSaveActivate: 'Aktifkan Folder Simpan Lokal',
+    localSaveDescPending: 'Aktifkan folder lokal agar file .m4a dan catatan rapat (.abba.json) langsung ditulis diam-diam ke folder tersebut setiap rekaman berhenti.',
+    localSaveDescAuto: 'Browser ini tidak mendukung pemilih folder \u2014 gunakan mode penyimpanan lokal otomatis (arsip browser + unduhan perangkat).',
+    localSaveDescReady: 'Siap merekam: saat rekaman berhenti, file .m4a dan catatan .abba.json langsung ditulis ke lokasi ini di latar belakang.',
+    localSaveRequired: 'Wajib Diaktifkan Sebelum Merekam',
+    localSaveAutoName: 'Penyimpanan Lokal Otomatis',
+    localSaveAutoToast: 'Penyimpanan lokal otomatis aktif. Rekaman tersimpan di arsip browser dan dapat diekspor kapan saja.',
+    recorderSub: 'Mikrofon diperkuat + suara sistem keluar dicampur jadi satu file .m4a',
+    transcriptSub: 'Segmen terbaru selalu terlihat \u2014 auto-scroll halus saat merekam',
+    notesSub: 'Ringkasan eksekutif, poin pembahasan, dan tindak lanjut',
+    recordSystemAudio: 'Rekam Suara Sistem / Speaker Keluar',
+    latestBadge: 'TERBARU'
   },
   en: {
     settings: 'Settings',
@@ -399,7 +413,21 @@ const translations = {
     viewerAuthTitle: 'Viewer Mode',
     viewerAuthHelp: 'Read only. Enter the viewer code from the meeting owner.',
     viewerEnter: 'Open Viewer Mode',
-    viewerInvalid: 'Viewer code not found. Check the code from the meeting owner.'
+    viewerInvalid: 'Viewer code not found. Check the code from the meeting owner.',
+    localSaveTitle: 'LOCAL SAVE STORAGE',
+    localSaveSub: 'Automatic destination for recordings & notes \u2014 no Save As dialog',
+    localSaveActivate: 'Activate Local Save Folder',
+    localSaveDescPending: 'Activate a local folder so .m4a files and meeting notes (.abba.json) are silently written there whenever recording stops.',
+    localSaveDescAuto: 'This browser does not support a folder picker \u2014 use automatic local storage mode (browser archive + device downloads).',
+    localSaveDescReady: 'Ready to record: when recording stops, the .m4a file and .abba.json notes are written to this location in the background.',
+    localSaveRequired: 'Must Be Enabled Before Recording',
+    localSaveAutoName: 'Automatic Local Storage',
+    localSaveAutoToast: 'Automatic local storage enabled. Recordings are kept in the browser archive and can be exported anytime.',
+    recorderSub: 'Boosted microphone + system output mixed into a single .m4a file',
+    transcriptSub: 'Newest segments always visible \u2014 smooth auto-scroll while recording',
+    notesSub: 'Executive summary, key points, and action items',
+    recordSystemAudio: 'Record System / Speaker Output',
+    latestBadge: 'LATEST'
   }
 } as const;
 
@@ -430,6 +458,8 @@ interface Meeting {
   title: string;
   description: string | null;
   meeting_date: string;
+  createdAt?: string;
+  updatedAt?: string;
   status: string;
   transcript?: string;
   executive_summary?: string;
@@ -493,6 +523,13 @@ const VIEWER_SESSION_STORAGE = 'abba_viewer_session';
 const RECOVERY_KEY_STORAGE = 'abba_master_recovery_hash';
 const LIVE_FALLBACK_DELAY_MS = 10_000;
 const LIVE_FALLBACK_CHUNK_MS = 10_000;
+// Kotak LIVE SPEECH hanya menampilkan ekor kalimat yang sedang diucapkan.
+const LIVE_INTERIM_MAX_CHARS = 180;
+// Auto-chunking: kalimat interim sepanjang ini langsung dikunci jadi segmen.
+const LIVE_INTERIM_MAX_WORDS = 18;
+const LIVE_SILENCE_COMMIT_MS = 1500;
+// Tulis riwayat teks (localStorage + IndexedDB) setelah jeda singkat ini.
+const PERSIST_DEBOUNCE_MS = 1500;
 // Batas arsip audio di IndexedDB: hanya sesi terbaru agar kuota browser aman.
 const MAX_STORED_AUDIO_SESSIONS = 6;
 const MIN_DECODE_MEMORY_BUDGET_BYTES = 256 * 1024 * 1024;
@@ -1437,6 +1474,12 @@ const normalizeStoredMeeting = (value: unknown): Meeting | null => {
     title: meeting.title,
     description: typeof meeting.description === 'string' ? meeting.description : null,
     meeting_date: typeof meeting.meeting_date === 'string' ? meeting.meeting_date : new Date().toISOString(),
+    createdAt: typeof meeting.createdAt === 'string' && meeting.createdAt
+      ? meeting.createdAt
+      : (typeof meeting.meeting_date === 'string' && meeting.meeting_date ? meeting.meeting_date : new Date().toISOString()),
+    updatedAt: typeof meeting.updatedAt === 'string' && meeting.updatedAt
+      ? meeting.updatedAt
+      : (typeof meeting.meeting_date === 'string' && meeting.meeting_date ? meeting.meeting_date : new Date().toISOString()),
     status: typeof meeting.status === 'string' ? meeting.status : 'draft',
     ...(typeof meeting.transcript === 'string' ? { transcript: meeting.transcript } : {}),
     ...(typeof meeting.executive_summary === 'string' ? { executive_summary: meeting.executive_summary } : {}),
@@ -1634,7 +1677,7 @@ const migrateLegacySessions = async (
     if (!meetingsById.has(meeting.id)) meetingsById.set(meeting.id, meeting);
   }
   const meetings = [...meetingsById.values()]
-    .sort((left, right) => Date.parse(right.meeting_date) - Date.parse(left.meeting_date));
+    .sort((left, right) => meetingTimestamp(right) - meetingTimestamp(left));
   if (keysToRemove.length) {
     const meetingIdsWithoutAudio = [...legacyMeetings.keys()].filter((id) =>
       !existingRecords.some((record) => record.meeting.id === id && record.audioBlob)
@@ -1654,7 +1697,7 @@ const migrateLegacySessions = async (
     await removeLegacyAudio(migrated.migratedKeys);
     keysToRemove.forEach((key) => localStorage.removeItem(key));
     return meetingsWithAudioMetadata.sort(
-      (left, right) => Date.parse(right.meeting_date) - Date.parse(left.meeting_date)
+      (left, right) => meetingTimestamp(right) - meetingTimestamp(left)
     );
   }
   return meetings;
@@ -1906,6 +1949,61 @@ const ACCEPTED_INGEST_EXTENSIONS = [
   '.jpg', '.jpeg', '.png', '.webp', '.pdf', '.txt', '.csv', '.docx', '.xlsx', '.pptx'
 ];
 
+const tailText = (value: string, max = LIVE_INTERIM_MAX_CHARS): string => {
+  const clean = value.replace(/\s+/g, ' ').trim();
+  if (clean.length <= max) return clean;
+  return '…' + clean.slice(clean.length - max).replace(/^\s+/, '');
+};
+
+const countWords = (value: string): number =>
+  value.trim().split(/\s+/).filter(Boolean).length;
+
+// Urutan COMMAND CENTER: rapat dengan aktivitas terbaru selalu paling atas.
+const meetingTimestamp = (meeting: Meeting): number => {
+  const parsed = Date.parse(meeting.updatedAt ?? '') || Date.parse(meeting.meeting_date) || 0;
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
+const sortMeetingsDesc = (list: Meeting[]): Meeting[] =>
+  [...list].sort((left, right) => meetingTimestamp(right) - meetingTimestamp(left));
+
+const formatRelativeTime = (iso: string, lang: AppLanguage): string => {
+  const then = Date.parse(iso);
+  if (!Number.isFinite(then)) return '';
+  const diffMs = Math.max(0, Date.now() - then);
+  const minutes = Math.floor(diffMs / 60000);
+  const hours = Math.floor(minutes / 60);
+  const days = Math.floor(hours / 24);
+  if (minutes < 1) return lang === 'id' ? 'baru saja' : 'just now';
+  if (minutes < 60) return lang === 'id' ? minutes + ' menit lalu' : minutes + ' min ago';
+  if (hours < 24) return lang === 'id' ? hours + ' jam lalu' : hours + ' h ago';
+  if (days < 7) return lang === 'id' ? days + ' hari lalu' : days + ' d ago';
+  if (days < 30) return lang === 'id' ? Math.floor(days / 7) + ' minggu lalu' : Math.floor(days / 7) + ' w ago';
+  return lang === 'id' ? Math.floor(days / 30) + ' bulan lalu' : Math.floor(days / 30) + ' mo ago';
+};
+
+// Hanya kolom teks yang boleh masuk localStorage: audio mentah tidak pernah
+// diserialisasi sehingga kuota teks tetap kecil (< 500 KB untuk ratusan rapat).
+const serializeMeetingsSnapshot = (meetings: Meeting[]): string => JSON.stringify(
+  meetings.map((meeting) => ({
+    id: meeting.id,
+    title: meeting.title,
+    description: meeting.description,
+    meeting_date: meeting.meeting_date,
+    createdAt: meeting.createdAt,
+    updatedAt: meeting.updatedAt,
+    status: meeting.status,
+    transcript: meeting.transcript,
+    executive_summary: meeting.executive_summary,
+    key_points: meeting.key_points,
+    action_items: meeting.action_items,
+    audio_file_name: meeting.audio_file_name,
+    audio_mime_type: meeting.audio_mime_type,
+    viewer_code: meeting.viewer_code,
+    speakers: meeting.speakers
+  }))
+);
+
 const shiftTimestamp = (timestamp: string, offsetSeconds: number) => {
   const parts = timestamp.split(':').map((part) => Number(part));
   let total = 0;
@@ -1974,6 +2072,11 @@ const sanitizeFileName = (value: string) =>
   value.replace(/[\\/:*?"<>|]+/g, '-').replace(/\s+/g, '_').replace(/_+/g, '_').slice(0, 60) || 'Sesi';
 
 const fileStamp = () => new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+
+const meetingFileStamp = (date: Date = new Date()): string => {
+  const pad = (part: number) => String(part).padStart(2, '0');
+  return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) + '_' + pad(date.getHours()) + '-' + pad(date.getMinutes());
+};
 
 const downloadBlobFile = (data: Blob | string, fileName: string) => {
   const blob = typeof data === 'string' ? new Blob([data], { type: 'application/json' }) : data;
@@ -2172,6 +2275,14 @@ export default function App() {
   const [storageQuotaBytes, setStorageQuotaBytes] = useState<number | null>(null);
   const [storageEstimateUnavailable, setStorageEstimateUnavailable] = useState(false);
   const [outputFolderHandle, setOutputFolderHandle] = useState<OutputDirectoryHandle | null>(null);
+  const [autoLocalSaveEnabled, setAutoLocalSaveEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('abba_local_save_auto') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [recordSystemAudio, setRecordSystemAudio] = useState(false);
   const [outputHistory, setOutputHistory] = useState<OutputHistoryEntry[]>(() => {
     try {
       const saved = localStorage.getItem(OUTPUT_HISTORY_STORAGE);
@@ -2217,8 +2328,8 @@ export default function App() {
   const [viewerError, setViewerError] = useState('');
   const [viewerLoading, setViewerLoading] = useState(false);
   const [syncQueueCount, setSyncQueueCount] = useState(0);
-  const [liveCaption, setLiveCaption] = useState('');
   const [liveInterim, setLiveInterim] = useState('');
+  const [isLiveListening, setIsLiveListening] = useState(false);
   const [installAvailable, setInstallAvailable] = useState(false);
   const [liveCaptionEnabled, setLiveCaptionEnabled] = useState<boolean>(() => {
     try {
@@ -2246,6 +2357,9 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
+  const systemStreamRef = useRef<MediaStream | null>(null);
+  const mixerContextRef = useRef<AudioContext | null>(null);
+  const recordSystemAudioRef = useRef(false);
   const audioChunksRef = useRef<Blob[]>([]);
   // Blob rekaman terakhir disimpan di memori: sumber utama tombol "Sync Audio Akurat"
   // ketika IndexedDB/penyimpanan browser gagal menulis audio.
@@ -2271,6 +2385,10 @@ export default function App() {
   const recordingMeetingIdRef = useRef<string | null>(null);
   const recordingStartedAtRef = useRef(0);
   const liveUtteranceStartRef = useRef<number | null>(null);
+  const liveInterimBufferRef = useRef('');
+  const liveChunkPrefixRef = useRef('');
+  const liveSilenceTimerRef = useRef<number | null>(null);
+  const persistMeetingsRef = useRef<() => void>(() => undefined);
   const liveFallbackTimerRef = useRef<number | null>(null);
   const liveFallbackActiveRef = useRef(false);
   const liveFallbackBusyRef = useRef(false);
@@ -2347,6 +2465,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    recordSystemAudioRef.current = recordSystemAudio;
+  }, [recordSystemAudio]);
+
+  useEffect(() => {
     liveCaptionEnabledRef.current = liveCaptionEnabled;
     try {
       localStorage.setItem(LIVE_CAPTION_STORAGE, liveCaptionEnabled ? '1' : '0');
@@ -2363,11 +2485,12 @@ export default function App() {
     }, 4500);
   }, []);
 
+  const localSaveReady = Boolean(outputFolderHandle) || autoLocalSaveEnabled;
   const selectedMeeting = meetings.find((meeting) => meeting.id === selectedMeetingId) ?? null;
   const executiveSummary = selectedMeeting?.executive_summary ?? '';
   const keyPoints = selectedMeeting?.key_points ?? [];
   const actionItems = selectedMeeting?.action_items ?? [];
-  const filteredMeetings = meetings.filter((meeting) => {
+  const filteredMeetings = sortMeetingsDesc(meetings).filter((meeting) => {
     const query = searchQuery.trim().toLowerCase();
     if (!query) return true;
     return meeting.title.toLowerCase().includes(query)
@@ -2378,8 +2501,11 @@ export default function App() {
   const backupReminder = lastBackupAt !== null && Date.now() - lastBackupAt > 7 * 24 * 60 * 60 * 1000;
 
   const updateMeeting = useCallback((meetingId: string, patch: Partial<Meeting>) => {
+    const nowIso = new Date().toISOString();
     setMeetings((previous) => previous.map((meeting) =>
-      meeting.id === meetingId ? { ...meeting, ...patch } : meeting));
+      meeting.id === meetingId
+        ? { ...meeting, ...patch, updatedAt: patch.updatedAt ?? nowIso }
+        : meeting));
   }, []);
 
   useEffect(() => {
@@ -2430,6 +2556,16 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(OUTPUT_HISTORY_STORAGE, JSON.stringify(outputHistory.slice(0, 40)));
   }, [outputHistory]);
+
+  useEffect(() => {
+    if (!isRecording || transcriptMode !== 'review') return;
+    const list = reviewListRef.current;
+    if (!list) return;
+    const frame = window.requestAnimationFrame(() => {
+      list.scrollTo({ top: list.scrollHeight, behavior: 'smooth' });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [segments, liveInterim, isRecording, transcriptMode]);
 
   useEffect(() => {
     let active = true;
@@ -2579,7 +2715,7 @@ export default function App() {
         }
       }
       const next = [...byId.values()].sort(
-        (left, right) => Date.parse(right.meeting_date) - Date.parse(left.meeting_date)
+        (left, right) => meetingTimestamp(right) - meetingTimestamp(left)
       );
       let restoreId: string | null = localStorage.getItem(selectedKey)
         ?? localStorage.getItem(SELECTED_MEETING_STORAGE_V1);
@@ -2600,17 +2736,25 @@ export default function App() {
     return () => { active = false; };
   }, [auth]);
 
+  // Riwayat permanen: metadata + segmen teks ditulis ke localStorage & IndexedDB
+  // secara debounced (1.5 detik) setiap ada perubahan, lalu dipaksa flush saat
+  // tab ditutup/disembunyikan agar tidak ada satu segmen pun yang hilang.
   useEffect(() => {
     if (!auth || !meetingsLoaded) return;
     const space = getSessionNamespace(auth);
-    try {
-      localStorage.setItem(`${MEETINGS_SNAPSHOT_PREFIX}${space}`, JSON.stringify(meetings));
-      localStorage.setItem(MEETINGS_STORAGE_V1, JSON.stringify(meetings));
-    } catch (error) {
-      console.error('Snapshot rapat gagal disimpan ke localStorage:', error);
-    }
-    void saveMeetingsToIndexedDB(space, meetings)
-      .catch((error) => console.error('Sinkronisasi rapat ke IndexedDB gagal:', error));
+    const writeTextSnapshot = () => {
+      const latest = meetingsRef.current;
+      try {
+        localStorage.setItem(`${MEETINGS_SNAPSHOT_PREFIX}${space}`, serializeMeetingsSnapshot(latest));
+        localStorage.setItem(MEETINGS_STORAGE_V1, serializeMeetingsSnapshot(latest));
+      } catch (error) {
+        console.error('Snapshot rapat gagal disimpan ke localStorage:', error);
+      }
+      void saveMeetingsToIndexedDB(space, latest)
+        .catch((error) => console.error('Sinkronisasi rapat ke IndexedDB gagal:', error));
+    };
+    persistMeetingsRef.current = writeTextSnapshot;
+    const debounceTimer = window.setTimeout(writeTextSnapshot, PERSIST_DEBOUNCE_MS);
 
     const previousSnapshot = syncSnapshotRef.current;
     const nextSnapshot = new Map<string, string>();
@@ -2626,7 +2770,25 @@ export default function App() {
     }
     syncSnapshotRef.current = nextSnapshot;
     void flushSyncQueue().then(() => setSyncQueueCount(getSyncQueueLength()));
+    return () => window.clearTimeout(debounceTimer);
   }, [auth, meetings, meetingsLoaded]);
+
+  // beforeunload tidak menunggu async: localStorage ditulis sinkron, IndexedDB
+  // tetap dicoba. pagehide/visibilitychange menangani PWA & Android.
+  useEffect(() => {
+    const flush = () => persistMeetingsRef.current();
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') flush();
+    };
+    window.addEventListener('beforeunload', flush);
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('beforeunload', flush);
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, []);
 
   useEffect(() => {
     if (!auth) return;
@@ -3076,11 +3238,14 @@ export default function App() {
     const title = newTitle.trim();
     if (!title) return;
     setCreateLoading(true);
+    const nowIso = new Date().toISOString();
     const meeting: Meeting = {
       id: crypto.randomUUID(),
       title,
       description: newDesc.trim() || null,
-      meeting_date: new Date().toISOString(),
+      meeting_date: nowIso,
+      createdAt: nowIso,
+      updatedAt: nowIso,
       status: 'draft',
       transcript: '',
       executive_summary: '',
@@ -3285,17 +3450,21 @@ export default function App() {
       pushToast('Rekaman kosong: mikrofon tidak mengirim audio. Periksa izin mikrofon lalu coba lagi.', 'warning');
       return;
     }
-    // 1) Konversi ke MP3 mono 32 kbps agar kecil dan dikenali sebagai audio murni.
-    setTranscriptStatus('Mengompres rekaman ke MP3...');
+    // 1) Utamakan M4A/AAC native (audio/mp4). Bila browser hanya memberi
+    // webm/ogg, transkode ke MP3 mono kecil agar tetap ringan & dikenali Gemini.
+    setTranscriptStatus('Menyiapkan berkas rekaman...');
     let blob = rawBlob;
-    try {
-      const mp3 = await encodeBlobToMp3(rawBlob);
-      if (mp3.size > 0) blob = mp3;
-    } catch (error) {
-      console.error('[ABBA] Konversi MP3 gagal, rekaman asli tetap disimpan:', error);
+    const isMp4Audio = (rawBlob.type || '').includes('mp4');
+    if (!isMp4Audio) {
+      try {
+        const mp3 = await encodeBlobToMp3(rawBlob);
+        if (mp3.size > 0) blob = mp3;
+      } catch (error) {
+        console.error('[ABBA] Konversi audio gagal, rekaman asli tetap disimpan:', error);
+      }
     }
     const extension = getAudioExtensionFromBlob(blob);
-    const fileName = 'rekaman-' + meetingId + '-' + fileStamp() + '.' + extension;
+    const fileName = 'ABBA_Meeting_' + meetingFileStamp() + '.' + extension;
     // Simpan ke ref lebih dulu supaya transkripsi tetap bisa berjalan meski
     // penulisan IndexedDB gagal (mode privat, kuota penuh, WebView ketat).
     activeAudioBlobRef.current = { meetingId, blob };
@@ -3326,7 +3495,7 @@ export default function App() {
       meetingId,
       ...meetingsRef.current
         .filter((meeting) => meeting.id !== meetingId)
-        .sort((left, right) => Date.parse(right.meeting_date) - Date.parse(left.meeting_date))
+        .sort((left, right) => meetingTimestamp(right) - meetingTimestamp(left))
         .slice(0, MAX_STORED_AUDIO_SESSIONS - 1)
         .map((meeting) => meeting.id)
     ]);
@@ -3358,7 +3527,7 @@ export default function App() {
     if (folderName) {
       pushToast(savedLabel + ' tersimpan otomatis di folder ' + folderName + ' dan arsip browser.', 'success');
     } else if (storedInBrowser) {
-      pushToast(savedLabel + ' tersimpan otomatis di arsip browser. Ekspor manual lewat "Ekspor Audio (.mp3)".', 'success');
+      pushToast(savedLabel + ' tersimpan otomatis di arsip browser. Ekspor manual lewat "Ekspor Audio (.m4a)".', 'success');
     } else {
       pushToast(t('storageFullToast'), 'warning');
     }
@@ -3380,7 +3549,6 @@ export default function App() {
           : transcriptToSegments(liveText);
         const mergedLive = mergeTranscriptSegments(baseSegments, liveSegments);
         persistTranscript(mergedLive, meetingId);
-        setLiveCaption('');
         setLiveInterim('');
         setTranscriptStatus('Transkrip live tersimpan · ' + mergedLive.length + ' segmen. Tambahkan Gemini API Key untuk transkrip akurat.');
       } else {
@@ -3418,7 +3586,6 @@ export default function App() {
       liveSegmentsRef.current = [];
       liveFinalRef.current = '';
       recordingBaselineRef.current = [];
-      setLiveCaption('');
       setLiveInterim('');
       setSyncProgress(100);
       setTranscriptStatus('Transkrip otomatis selesai · ' + nextSegments.length + ' segmen');
@@ -3434,6 +3601,13 @@ export default function App() {
   const stopLiveRecognition = () => {
     const recognition = recognitionRef.current;
     recognitionRef.current = null;
+    if (liveSilenceTimerRef.current !== null) {
+      window.clearTimeout(liveSilenceTimerRef.current);
+      liveSilenceTimerRef.current = null;
+    }
+    liveInterimBufferRef.current = '';
+    liveChunkPrefixRef.current = '';
+    setIsLiveListening(false);
     setLiveInterim('');
     if (!recognition) return;
     try {
@@ -3448,22 +3622,28 @@ export default function App() {
 
   // Kunci satu kalimat Live Caption menjadi segmen ber-timestamp dan simpan
   // permanen (localStorage + IndexedDB + antrean Supabase) tanpa API key.
-  const commitLiveSegment = (text: string, startSeconds: number) => {
+  const commitLiveSegment = (text: string, startSeconds: number, fromInterim = false): boolean => {
     const meetingId = recordingMeetingIdRef.current;
-    const clean = text.trim();
-    if (!meetingId || !clean) return;
+    const clean = text.trim().replace(/^[.,;:!?…\s]+/, '');
+    if (!meetingId || !clean || !/[\p{L}\p{N}]/u.test(clean)) return false;
     const last = liveSegmentsRef.current[liveSegmentsRef.current.length - 1];
     const seconds = Math.max(startSeconds, last ? timestampToSeconds(last.timestamp) : 0);
     const segment = createTranscriptSegment(clean, formatAudioTimestamp(seconds), 0.92);
-    // Web Speech kadang mengulang hasil final yang sama: jangan tumbuk ganda.
-    if (liveSegmentsRef.current.some((item) => item.text.trim().toLowerCase() === segment.text.toLowerCase())) {
-      return;
-    }
+    const normalized = segment.text.toLowerCase();
+    // Web Speech kadang mengulang hasil yang sama (final setelah potongan
+    // interim): jangan sampai segmen kembar menumpuk di riwayat.
+    const duplicated = liveSegmentsRef.current.slice(-4).some((item) => {
+      const existing = item.text.trim().toLowerCase();
+      return existing === normalized || existing.endsWith(normalized) || normalized.endsWith(existing);
+    });
+    if (duplicated) return false;
     liveSegmentsRef.current = [...liveSegmentsRef.current, segment];
+    if (fromInterim) liveChunkPrefixRef.current = clean;
     persistTranscript(
       mergeTranscriptSegments(recordingBaselineRef.current, liveSegmentsRef.current),
       meetingId
     );
+    return true;
   };
 
   const startLiveRecognition = () => {
@@ -3484,7 +3664,12 @@ export default function App() {
     }
     liveFinalRef.current = '';
     liveUtteranceStartRef.current = null;
-    setLiveCaption('');
+    liveInterimBufferRef.current = '';
+    liveChunkPrefixRef.current = '';
+    if (liveSilenceTimerRef.current !== null) {
+      window.clearTimeout(liveSilenceTimerRef.current);
+      liveSilenceTimerRef.current = null;
+    }
     setLiveInterim('');
     setLiveSpeechNotice('');
     const recognition = new Constructor();
@@ -3492,6 +3677,24 @@ export default function App() {
     recognition.continuous = true;
     recognition.interimResults = true;
     recognition.maxAlternatives = 1;
+    const clearSilenceTimer = () => {
+      if (liveSilenceTimerRef.current !== null) {
+        window.clearTimeout(liveSilenceTimerRef.current);
+        liveSilenceTimerRef.current = null;
+      }
+    };
+    // Potongan interim yang sudah dikunci tidak boleh masuk lagi saat Web Speech
+    // mengirim ulang seluruh kalimat pada event berikutnya.
+    const stripCommittedChunk = (value: string): string => {
+      const clean = value.trim();
+      const prefix = liveChunkPrefixRef.current.trim();
+      if (!prefix) return clean;
+      const lowerClean = clean.toLowerCase();
+      const lowerPrefix = prefix.toLowerCase();
+      if (lowerClean.startsWith(lowerPrefix)) return clean.slice(prefix.length).trim();
+      if (lowerPrefix.startsWith(lowerClean)) return '';
+      return clean;
+    };
     recognition.onresult = (event) => {
       let interim = '';
       let finalText = '';
@@ -3501,19 +3704,48 @@ export default function App() {
         if (result?.isFinal) finalText += ' ' + text;
         else interim += text;
       }
-      if (interim.trim() && liveUtteranceStartRef.current === null) {
-        liveUtteranceStartRef.current = recordingElapsedSeconds();
+      if (interim.trim()) {
+        if (liveUtteranceStartRef.current === null) {
+          liveUtteranceStartRef.current = recordingElapsedSeconds();
+        }
+        const pending = stripCommittedChunk(interim);
+        liveInterimBufferRef.current = pending;
+        setLiveInterim(pending);
+        clearSilenceTimer();
+        if (countWords(pending) >= LIVE_INTERIM_MAX_WORDS) {
+          // Auto-chunking: kalimat panjang dikunci segera agar buffer tetap ringan.
+          const committed = commitLiveSegment(pending, liveUtteranceStartRef.current, true);
+          if (committed) {
+            liveInterimBufferRef.current = '';
+            liveUtteranceStartRef.current = null;
+            setLiveInterim('');
+          }
+        } else if (pending) {
+          // Jeda bicara 1.5 detik menutup kalimat menjadi satu segmen permanen.
+          liveSilenceTimerRef.current = window.setTimeout(() => {
+            liveSilenceTimerRef.current = null;
+            const tail = liveInterimBufferRef.current.trim();
+            if (!tail) return;
+            commitLiveSegment(tail, liveUtteranceStartRef.current ?? recordingElapsedSeconds(), true);
+            liveInterimBufferRef.current = '';
+            liveUtteranceStartRef.current = null;
+            setLiveInterim('');
+          }, LIVE_SILENCE_COMMIT_MS);
+        }
       }
       if (finalText.trim()) {
+        clearSilenceTimer();
         const startedAt = liveUtteranceStartRef.current ?? recordingElapsedSeconds();
+        const clean = stripCommittedChunk(finalText);
+        liveChunkPrefixRef.current = '';
+        liveInterimBufferRef.current = '';
         liveUtteranceStartRef.current = null;
-        const clean = finalText.trim();
-        liveFinalRef.current = `${liveFinalRef.current} ${clean}`.trim();
-        // Jeda kalimat terdeteksi: teks interim terkunci menjadi segmen bertimestamp.
-        commitLiveSegment(clean, startedAt);
+        if (clean) {
+          liveFinalRef.current = `${liveFinalRef.current} ${clean}`.trim();
+          commitLiveSegment(clean, startedAt);
+        }
+        setLiveInterim('');
       }
-      setLiveCaption(liveFinalRef.current);
-      setLiveInterim(interim.trim());
     };
     recognition.onerror = (event) => {
       const error = event.error;
@@ -3521,6 +3753,7 @@ export default function App() {
       if (error === 'not-allowed' || error === 'service-not-allowed') {
         // Jangan pernah mengulang: setiap pengulangan dapat memunculkan dialog izin.
         recognitionRef.current = null;
+        setIsLiveListening(false);
         setLiveCaptionEnabled(false);
         setLiveSpeechNotice('Izin mikrofon untuk Live Caption ditolak. Transkrip akurat tetap dibuat dari rekaman Gemini setelah stop.');
         return;
@@ -3531,14 +3764,20 @@ export default function App() {
       if (recognitionRef.current !== recognition) return;
       // Satu sesi per rekaman — tanpa auto-restart loop.
       recognitionRef.current = null;
+      clearSilenceTimer();
+      liveInterimBufferRef.current = '';
+      liveChunkPrefixRef.current = '';
+      setIsLiveListening(false);
       setLiveInterim('');
     };
     recognitionRef.current = recognition;
     try {
       recognition.start();
+      setIsLiveListening(true);
     } catch (error) {
       console.warn('Transkrip live tidak dapat dimulai:', error);
       recognitionRef.current = null;
+      setIsLiveListening(false);
       setLiveSpeechNotice('Live Caption tidak dapat dimulai di browser ini. Transkrip akurat tetap dibuat dari rekaman setelah stop.');
     }
   };
@@ -3620,7 +3859,6 @@ export default function App() {
         if (!fresh.length) continue;
         liveSegmentsRef.current = [...liveSegmentsRef.current, ...fresh];
         liveFinalRef.current = liveSegmentsRef.current.map((segment) => segment.text).join(' ').trim();
-        setLiveCaption(liveFinalRef.current);
         persistTranscript(
           mergeTranscriptSegments(recordingBaselineRef.current, liveSegmentsRef.current),
           meetingId
@@ -3642,6 +3880,13 @@ export default function App() {
     stopLiveRecognition();
     mediaRecorderRef.current?.stop();
     mediaRecorderRef.current = null;
+    systemStreamRef.current?.getTracks().forEach((track) => track.stop());
+    systemStreamRef.current = null;
+    if (mixerContextRef.current) {
+      const ctx = mixerContextRef.current;
+      mixerContextRef.current = null;
+      void ctx.close().catch(() => undefined);
+    }
     mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
     mediaStreamRef.current = null;
     stopMeter();
@@ -3666,8 +3911,14 @@ export default function App() {
       const reusableStream = currentStream && currentStream.getAudioTracks().some((track) => track.readyState === 'live')
         ? currentStream
         : null;
-      // Satu-satunya pemanggilan getUserMedia per sesi rekaman.
-      const stream = reusableStream ?? await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!localSaveReady) {
+        setRecordingError('Aktifkan penyimpanan lokal terlebih dahulu.');
+        return;
+      }
+      // Satu-satunya pemanggilan getUserMedia per sesi rekaman: mikrofon diperkuat.
+      const micStream = reusableStream ?? await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      });
       micPermissionRef.current = 'granted';
       setMicPermission('granted');
       const space = getSessionNamespace(auth);
@@ -3681,11 +3932,59 @@ export default function App() {
       recordingMeetingIdRef.current = meetingId;
       recordingStartedAtRef.current = Date.now();
       setAuditFindings([]);
-      const mimeType = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']
+      let stream: MediaStream = micStream;
+      let systemStream: MediaStream | null = null;
+      if (recordSystemAudioRef.current && typeof navigator.mediaDevices.getDisplayMedia === 'function') {
+        try {
+          systemStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+          systemStream.getVideoTracks().forEach((track) => track.stop());
+          if (!systemStream.getAudioTracks().length) {
+            systemStream.getTracks().forEach((track) => track.stop());
+            systemStream = null;
+          }
+        } catch (error) {
+          console.warn('[ABBA] Suara sistem tidak dipilih, hanya mikrofon yang direkam:', error);
+          systemStream = null;
+        }
+      }
+      systemStreamRef.current = systemStream;
+      try {
+        const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (Ctx) {
+          const mixer = new Ctx();
+          mixerContextRef.current = mixer;
+          if (mixer.state === 'suspended') void mixer.resume().catch(() => undefined);
+          const dest = mixer.createMediaStreamDestination();
+          const micSource = mixer.createMediaStreamSource(micStream);
+          const micGain = mixer.createGain();
+          micGain.gain.value = 1.8;
+          const compressor = mixer.createDynamicsCompressor();
+          compressor.threshold.value = -24;
+          compressor.knee.value = 30;
+          compressor.ratio.value = 12;
+          compressor.attack.value = 0.003;
+          compressor.release.value = 0.25;
+          micSource.connect(micGain);
+          micGain.connect(compressor);
+          compressor.connect(dest);
+          if (systemStream) {
+            const sysSource = mixer.createMediaStreamSource(systemStream);
+            const sysGain = mixer.createGain();
+            sysGain.gain.value = 1.0;
+            sysSource.connect(sysGain);
+            sysGain.connect(dest);
+          }
+          stream = dest.stream;
+        }
+      } catch (error) {
+        console.warn('[ABBA] Mixer audio tidak tersedia, memakai mikrofon langsung:', error);
+        stream = micStream;
+      }
+      const mimeType = ['audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus']
         .find((candidate) => MediaRecorder.isTypeSupported(candidate));
       const recorder = new MediaRecorder(stream, {
         ...(mimeType ? { mimeType } : {}),
-        audioBitsPerSecond: AUDIO_BITRATE_BPS
+        audioBitsPerSecond: 128000
       });
       audioChunksRef.current = [];
       mediaStreamRef.current = stream;
@@ -3979,7 +4278,6 @@ export default function App() {
       liveSegmentsRef.current = [];
       liveFinalRef.current = '';
       recordingBaselineRef.current = [];
-      setLiveCaption('');
       setLiveInterim('');
       persistTranscript(merged, meetingId);
       setSyncProgress(100);
@@ -4299,16 +4597,24 @@ export default function App() {
 
   const handlePickOutputFolder = async () => {
     if (!isDirectoryPickerSupported()) {
-      pushToast('Browser ini tidak mendukung pemilihan folder. File akan diunduh ke folder Downloads perangkat.', 'info');
+      setAutoLocalSaveEnabled(true);
+      try { localStorage.setItem('abba_local_save_auto', '1'); } catch { /* mode privat */ }
+      pushToast(t('localSaveAutoToast'), 'success');
       return;
     }
     const picker = (window as unknown as WindowWithFileSystemAccess).showDirectoryPicker;
     if (!picker) {
-      pushToast('File akan diunduh ke folder Downloads perangkat.', 'info');
+      setAutoLocalSaveEnabled(true);
+      try { localStorage.setItem('abba_local_save_auto', '1'); } catch { /* mode privat */ }
+      pushToast(t('localSaveAutoToast'), 'success');
       return;
     }
     try {
       const handle = await picker({ mode: 'readwrite' });
+      if (!(await ensureDirectoryPermission(handle))) {
+        pushToast('Izin folder lokal tidak diberikan. Aktifkan kembali izin tulis folder lalu coba lagi.', 'warning');
+        return;
+      }
       outputFolderRef.current = handle;
       setOutputFolderHandle(handle);
       await saveDirectoryHandle(handle).catch((error) => {
@@ -4324,7 +4630,7 @@ export default function App() {
 
   const getSessionsWithAudio = () => meetings.filter((meeting) => (audioBlobSizes[meeting.id] ?? 0) > 0);
 
-  // Satu-satunya jalur ekspor audio: hanya saat tombol "Ekspor Audio (.mp3)" diklik.
+  // Satu-satunya jalur ekspor audio: hanya saat tombol "Ekspor Audio (.m4a)" diklik.
   const handleDownloadAudio = async (meeting: Meeting) => {
     if (!auth) return;
     const namespace = getSessionNamespace(auth);
@@ -4432,7 +4738,7 @@ export default function App() {
       const merged = new Map(meetings.map((meeting) => [meeting.id, meeting]));
       cleanMeetings.forEach((meeting) => merged.set(meeting.id, meeting));
       const next = [...merged.values()].sort(
-        (left, right) => Date.parse(right.meeting_date) - Date.parse(left.meeting_date)
+        (left, right) => meetingTimestamp(right) - meetingTimestamp(left)
       );
       setMeetings(next);
       await saveMeetingsToIndexedDB(getSessionNamespace(auth), next, importedAudio);
@@ -4550,7 +4856,11 @@ export default function App() {
                 <div className="transcript-box">
                   <div className="transcript-header">
                     <div className="transcript-heading">
-                      <span className="transcript-label"><FileText size={15} /> {t('transcript')}</span>
+                      <span className="panel-head-icon" aria-hidden="true"><FileText size={15} /></span>
+                      <div className="panel-head-text">
+                        <span className="transcript-label">{t('transcript')}</span>
+                        <p>{t('transcriptSub')}</p>
+                      </div>
                       <span className="transcript-verification">{t('viewerOnlyRead')}</span>
                     </div>
                   </div>
@@ -4841,11 +5151,47 @@ export default function App() {
 
             <div className="grid-workspace">
               <div className="workspace-column">
+                <section className={'local-save-panel ' + (localSaveReady ? 'is-ready' : 'is-pending')} aria-label={t('localSaveTitle')}>
+                  <header className="panel-head local-save-head">
+                    <span className="panel-head-icon" aria-hidden="true">💾</span>
+                    <div className="panel-head-text">
+                      <h4>{t('localSaveTitle')}</h4>
+                      <p>{t('localSaveSub')}</p>
+                    </div>
+                    {localSaveReady ? (
+                      <span className="local-save-badge is-ready" role="status">
+                        ✅ Penyimpanan Lokal Aktif: {outputFolderHandle ? outputFolderHandle.name : t('localSaveAutoName')}
+                      </span>
+                    ) : (
+                      <span className="local-save-badge is-pending" role="status">
+                        ⚠️ {t('localSaveRequired')}
+                      </span>
+                    )}
+                  </header>
+                  <p className="local-save-desc">
+                    {localSaveReady
+                      ? t('localSaveDescReady')
+                      : isDirectoryPickerSupported()
+                        ? t('localSaveDescPending')
+                        : t('localSaveDescAuto')}
+                  </p>
+                  <button
+                    type="button"
+                    className="local-save-activate"
+                    onClick={() => void handlePickOutputFolder()}
+                    disabled={isRecording}
+                  >
+                    {outputFolderHandle ? '📁 ' + outputFolderHandle.name + ' — ' + (language === 'id' ? 'Ubah Folder' : 'Change Folder') : '💾 ' + t('localSaveActivate')}
+                  </button>
+                </section>
+
                 <div className="recorder-box">
-                  <div className="recorder-header">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <div className="recorder-header panel-head">
+                    <span className="panel-head-icon" aria-hidden="true"><Mic size={15} /></span>
+                    <div className="panel-head-text">
                       <span className={`live-dot ${isRecording ? 'is-active' : ''}`} />
                       <h4>{t('recorder')}</h4>
+                      <p>{t('recorderSub')}</p>
                     </div>
                     <div className="timer-row">
                       <div className={`timer-display ${isRecording ? 'pulse-timer' : ''}`}>
@@ -4869,7 +5215,14 @@ export default function App() {
                         <Square size={15} /> {t('stopRecording')}
                       </button>
                     ) : (
-                      <button type="button" className="btn-rec-start" onClick={() => void startRecording()}>
+                      <button
+                        type="button"
+                        className="btn-rec-start"
+                        onClick={() => void startRecording()}
+                        disabled={!localSaveReady}
+                        title={!localSaveReady ? 'Aktifkan penyimpanan lokal terlebih dahulu' : undefined}
+                        aria-disabled={!localSaveReady}
+                      >
                         <Mic size={15} /> {t('startRecording')}
                       </button>
                     )}
@@ -4910,6 +5263,22 @@ export default function App() {
                       />
                       <span>Live Caption</span>
                     </label>
+                    <label
+                      className={`live-caption-toggle ${recordSystemAudio ? 'is-on' : ''}`}
+                      title="Tangkap suara Zoom/Meet/YouTube dari tab atau layar (getDisplayMedia) lalu campur dengan mikrofon."
+                    >
+                      <input
+                        type="checkbox"
+                        checked={recordSystemAudio}
+                        disabled={isRecording || typeof navigator.mediaDevices?.getDisplayMedia !== 'function'}
+                        onChange={(event) => {
+                          const next = event.target.checked;
+                          recordSystemAudioRef.current = next;
+                          setRecordSystemAudio(next);
+                        }}
+                      />
+                      <span>🔊 {t('recordSystemAudio')}</span>
+                    </label>
                   </div>
                   {audioUrl && (
                     <div className="audio-player-wrap">
@@ -4919,7 +5288,7 @@ export default function App() {
                         className="audio-download-button"
                         onClick={() => void handleDownloadAudio(selectedMeeting)}
                       >
-                        <Download size={13} /> Ekspor Audio (.mp3)
+                        <Download size={13} /> Ekspor Audio (.m4a)
                       </button>
                     </div>
                   )}
@@ -5168,13 +5537,19 @@ export default function App() {
                           : 'SPEKTRUM AKTIF · transkripsi Gemini setelah stop'}
                       </span>
                       {liveCaptionEnabled && LIVE_SPEECH_SUPPORTED && (
-                        <p className={`transcript-live-text ${(liveCaption || liveInterim).trim() ? 'has-live-speech' : ''}`}>
-                          {liveCaption && <span className="transcript-live-final">{liveCaption}</span>}
-                          {liveInterim && <span className="transcript-live-interim"> {liveInterim}</span>}
-                          {!liveCaption && !liveInterim && <span>{t('waitingSpeech')}</span>}
+                        <p
+                          className={`transcript-live-text ${(liveInterim || segments[segments.length - 1]?.text || '').trim() ? 'has-live-speech' : ''}`}
+                          title={liveInterim || segments[segments.length - 1]?.text || ''}
+                        >
+                          {liveInterim
+                            ? <span className="transcript-live-interim">{tailText(liveInterim)}</span>
+                            : segments.length > 0
+                              ? <span className="transcript-live-final">{tailText(segments[segments.length - 1].text)}</span>
+                              : <span>{t('waitingSpeech')}</span>}
                         </p>
                       )}
-                      {liveSpeechNotice && <span className="transcript-live-hint">{liveSpeechNotice}</span>}
+                      {/* Jangan tampilkan peringatan merah saat Web Speech benar-benar mendengarkan. */}
+                      {liveSpeechNotice && !isLiveListening && <span className="transcript-live-hint">{liveSpeechNotice}</span>}
                       {liveCaptionEnabled && !LIVE_SPEECH_SUPPORTED && (
                         <span className="transcript-live-hint">
                           Browser ini belum mendukung transkrip live. Transkrip akurat tetap dibuat dari rekaman MP3 setelah stop.
@@ -5280,10 +5655,11 @@ export default function App() {
 
               <div className="workspace-column">
                 <div className="notula-box">
-                  <div className="notula-header">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <FileText size={16} color="#38bdf8" />
+                  <div className="notula-header panel-head">
+                    <span className="panel-head-icon is-green" aria-hidden="true"><FileText size={16} /></span>
+                    <div className="panel-head-text">
                       <h3>{t('notes')}</h3>
+                      <p>{t('notesSub')}</p>
                     </div>
                     <div className="action-capsule-group">
                       <select
@@ -5410,12 +5786,13 @@ export default function App() {
               </div>
             ) : (
               <div className="capsule-grid">
-                {filteredMeetings.map((meeting) => (
-                  <article key={meeting.id} className="meeting-grid-card" onClick={() => openMeetingDetail(meeting)}>
+                {filteredMeetings.map((meeting, meetingIndex) => (
+                  <article key={meeting.id} className={'meeting-grid-card' + (meetingIndex === 0 ? ' is-latest' : '')} onClick={() => openMeetingDetail(meeting)}>
                     <div className="meeting-card-top">
                       <span className={`pill-badge-sm ${meeting.status === 'completed' ? 'badge-done' : 'badge-pending'}`}>
                         {meeting.status === 'completed' ? t('completed') : t('draft')}
                       </span>
+                      {meetingIndex === 0 && <span className="latest-badge">{t('latestBadge')}</span>}
                       <h3 title={meeting.title}>{meeting.title}</h3>
                       <button
                         type="button"
@@ -5434,6 +5811,9 @@ export default function App() {
                       <span className="card-date">
                         <Clock size={12} />
                         {new Date(meeting.meeting_date).toLocaleDateString(language === 'id' ? 'id-ID' : 'en-US', { day: 'numeric', month: 'short', year: 'numeric' })}
+                        {formatRelativeTime(meeting.updatedAt ?? meeting.meeting_date ?? '', language) && (
+                          <span className="card-relative"> · {formatRelativeTime(meeting.updatedAt ?? meeting.meeting_date ?? '', language)}</span>
+                        )}
                       </span>
                       <button
                         type="button"
