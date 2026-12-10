@@ -12,6 +12,7 @@ import {
   enqueueMeetingDelete,
   flushSyncQueue,
   getSyncQueueLength,
+  getSyncErrorDetail,
   SYNC_QUEUE_EVENT
 } from './lib/offlineSync';
 import { supabase, isSupabaseConfigured, getSupabaseClient } from './lib/supabase';
@@ -30,6 +31,7 @@ interface TranscriptSegment {
   isAmbiguous: boolean;
   speaker?: string;
   pinned?: boolean;
+  isHighlight?: boolean;
 }
 
 interface AuditFinding {
@@ -608,7 +610,8 @@ const createTranscriptSegment = (
   confidence = 1,
   isAmbiguous = false,
   speaker?: string,
-  pinned = false
+  pinned = false,
+  isHighlight = false
 ): TranscriptSegment => {
   const normalizedText = text.trim();
   const repeatedWord = /\b([\p{L}\p{N}]+)(?:\s+\1){1,}\b/iu.test(normalizedText);
@@ -624,7 +627,8 @@ const createTranscriptSegment = (
     confidence,
     isAmbiguous: isAmbiguous || confidence < 0.78 || repeatedWord || incompleteEnding || uncertainPhrase || uncertainNumber,
     ...(speaker ? { speaker } : {}),
-    ...(pinned ? { pinned } : {})
+    ...(pinned ? { pinned } : {}),
+    ...(isHighlight ? { isHighlight } : {})
   };
 };
 
@@ -668,14 +672,26 @@ const transcriptToSegments = (value: string): TranscriptSegment[] => value
   .split(/\n/)
   .map((line) => {
     const timestampMatch = line.match(/^\[(\d{2,}:\d{2}(?::\d{2})?)\]\s*(.*)$/);
-    const text = timestampMatch ? timestampMatch[2] : line.trim();
+    let text = (timestampMatch ? timestampMatch[2] : line.trim()).trim();
+    let isHighlight = false;
+    if (text.startsWith('⭐')) {
+      isHighlight = true;
+      text = text.replace(/^⭐\s*/, '').trim();
+    }
+    // Label pembicara disimpan sebagai [Nama] di awal baris.
+    let speaker: string | undefined;
+    const speakerMatch = text.match(/^\[([^\[\]]{1,40})\]\s*(.*)$/);
+    if (speakerMatch) {
+      speaker = speakerMatch[1].trim();
+      text = speakerMatch[2].trim();
+    }
     if (!text) return null;
-    return createTranscriptSegment(text, timestampMatch?.[1] || '00:00');
+    return createTranscriptSegment(text, timestampMatch?.[1] || '00:00', 1, false, speaker, false, isHighlight);
   })
   .filter((segment): segment is TranscriptSegment => segment !== null);
 
 const segmentsToTranscript = (segments: TranscriptSegment[]): string => segments
-  .map((segment) => `[${segment.timestamp}] ${segment.text}`)
+  .map((segment) => `[${segment.timestamp}] ${segment.isHighlight ? '⭐ ' : ''}${segment.speaker ? `[${segment.speaker}] ` : ''}${segment.text}`)
   .join('\n');
 
 const transcriptCorrectionToSegments = (value: string): TranscriptSegment[] => {
@@ -2368,6 +2384,9 @@ export default function App() {
   const [segments, setSegments] = useState<TranscriptSegment[]>([]);
   const [transcriptDraft, setTranscriptDraft] = useState('');
   const [transcriptMode, setTranscriptMode] = useState<'review' | 'edit'>('review');
+  const [momentsOpen, setMomentsOpen] = useState(true);
+  const [flashSegmentId, setFlashSegmentId] = useState<string | null>(null);
+  const [pendingJumpSegmentId, setPendingJumpSegmentId] = useState<string | null>(null);
   const [correctionSegmentId, setCorrectionSegmentId] = useState<string | null>(null);
   const [correctionDraft, setCorrectionDraft] = useState('');
   const [isCorrecting, setIsCorrecting] = useState(false);
@@ -2389,6 +2408,7 @@ export default function App() {
   const [viewerError, setViewerError] = useState('');
   const [viewerLoading, setViewerLoading] = useState(false);
   const [syncQueueCount, setSyncQueueCount] = useState(0);
+  const [syncErrorDetail, setSyncErrorDetail] = useState<string | null>(() => getSyncErrorDetail());
   const [liveInterim, setLiveInterim] = useState('');
   const [isLiveListening, setIsLiveListening] = useState(false);
   const [installAvailable, setInstallAvailable] = useState(false);
@@ -2430,6 +2450,8 @@ export default function App() {
   const spectrumRef = useRef<HTMLDivElement | null>(null);
   const recordingIntervalRef = useRef<number | null>(null);
   const reviewListRef = useRef<HTMLDivElement | null>(null);
+  const segmentRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const flashTimerRef = useRef<number | null>(null);
   // AbortController aktif untuk proses DATA INGEST agar tombol "Batal"
   // bisa menghentikan permintaan Gemini yang sedang berjalan.
   const ingestAbortRef = useRef<AbortController | null>(null);
@@ -2570,8 +2592,13 @@ export default function App() {
   const filteredMeetings = sortMeetingsDesc(meetings).filter((meeting) => {
     const query = searchQuery.trim().toLowerCase();
     if (!query) return true;
+    // Cari di judul, deskripsi, isi transkrip, ringkasan, poin, dan tindak lanjut.
     return meeting.title.toLowerCase().includes(query)
-      || (meeting.description ?? '').toLowerCase().includes(query);
+      || (meeting.description ?? '').toLowerCase().includes(query)
+      || (meeting.transcript ?? '').toLowerCase().includes(query)
+      || (meeting.executive_summary ?? '').toLowerCase().includes(query)
+      || (meeting.key_points ?? []).some((point) => point.toLowerCase().includes(query))
+      || (meeting.action_items ?? []).some((item) => item.task.toLowerCase().includes(query));
   });
   const activeMasterCount = registry.filter((record) => record.role === 'MASTER' && record.active).length;
   const ambiguousSegments = segments.filter((segment) => segment.isAmbiguous);
@@ -2612,7 +2639,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const updateSyncCount = () => setSyncQueueCount(getSyncQueueLength());
+    const updateSyncCount = () => {
+      setSyncQueueCount(getSyncQueueLength());
+      setSyncErrorDetail(getSyncErrorDetail());
+    };
     updateSyncCount();
     const handleOnline = () => {
       pushToast('Koneksi pulih — mengirim antrean sinkronisasi ke Supabase...', 'info');
@@ -3450,6 +3480,56 @@ export default function App() {
       enqueueMeetingSync(auth.hash, { ...current, transcript: text });
       void flushSyncQueue().then(() => setSyncQueueCount(getSyncQueueLength()));
     }
+  };
+
+  const highlightedSegments = segments.filter((segment) => segment.isHighlight);
+
+  // Panel Momen: lompat langsung ke segmen ⭐ tanpa scroll seluruh transkrip.
+  const jumpToSegment = (segmentId: string) => {
+    setTranscriptMode('review');
+    setPendingJumpSegmentId(segmentId);
+  };
+
+  useEffect(() => {
+    if (!pendingJumpSegmentId || transcriptMode !== 'review') return;
+    const node = segmentRefs.current[pendingJumpSegmentId];
+    if (!node) return;
+    node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setFlashSegmentId(pendingJumpSegmentId);
+    if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = window.setTimeout(() => setFlashSegmentId(null), 2000);
+    setPendingJumpSegmentId(null);
+  }, [pendingJumpSegmentId, transcriptMode, segments]);
+
+  // ⭐ Tandai momen penting pada segmen terbaru agar diprioritaskan di brief.
+  const markMoment = () => {
+    if (!segments.length) {
+      pushToast('Belum ada segmen transkrip. Tunggu satu kalimat terbaca, lalu tandai momennya.', 'warning');
+      return;
+    }
+    const latest = segments[segments.length - 1];
+    const nextHighlight = !latest.isHighlight;
+    persistTranscript(segments.map((segment) =>
+      segment.id === latest.id ? { ...segment, isHighlight: nextHighlight || undefined } : segment));
+    pushToast(
+      nextHighlight
+        ? '⭐ Momen ' + latest.timestamp + ' ditandai dan akan diprioritaskan saat menyusun Intelligence Brief.'
+        : 'Penanda ⭐ pada segmen ' + latest.timestamp + ' dilepas.',
+      nextHighlight ? 'success' : 'info'
+    );
+  };
+
+  // Klik label waktu/pembicara pada baris transkrip untuk memberi nama pembicara.
+  const renameSpeaker = (segment: TranscriptSegment) => {
+    const input = window.prompt(
+      'Nama pembicara untuk segmen ' + segment.timestamp + ' (kosongkan untuk menghapus label):',
+      segment.speaker ?? ''
+    );
+    if (input === null) return;
+    const name = input.trim().slice(0, 40);
+    persistTranscript(segments.map((item) =>
+      item.id === segment.id ? { ...item, speaker: name || undefined } : item));
+    pushToast(name ? 'Pembicara "' + name + '" disimpan pada segmen ' + segment.timestamp + '.' : 'Label pembicara dihapus.', 'success');
   };
 
   const saveCorrection = () => {
@@ -4695,7 +4775,14 @@ export default function App() {
     if (!apiKey) return;
     setIsGeneratingNotes(true);
     try {
-      const styleInstruction = summaryStyle === 'detailed'
+      const highlightedMoment = segments.filter((segment) => segment.isHighlight);
+    const highlightBlock = highlightedMoment.length
+      ? '\n\nMomen penting yang ditandai ⭐ (WAJIB diprioritaskan pada ringkasan dan tindak lanjut):\n'
+        + highlightedMoment.map((segment) =>
+          '- [' + segment.timestamp + '] ' + (segment.speaker ? segment.speaker + ': ' : '') + segment.text
+        ).join('\n')
+      : '';
+    const styleInstruction = summaryStyle === 'detailed'
         ? 'Risalah detail dengan konteks lengkap per topik.'
         : summaryStyle === 'tasks'
           ? 'Fokus pada tugas, penanggung jawab, dan tenggat.'
@@ -4705,8 +4792,8 @@ export default function App() {
           + 'Balas hanya JSON: {"executive_summary":"...","key_points":["..."],'
           + '"action_items":[{"task":"...","done":false}]}. Gunakan bahasa yang sama dengan transkrip. '
           + 'key_points berisi 4-7 poin pembahasan sebagai kalimat utuh dan bersih: tanpa nomor, tanpa awalan angka, tanpa tanda hubung, tanpa simbol bullet. '
-          + 'action_items berupa tindak lanjut konkret beserta penanggung jawab dan tenggat bila disebutkan.\n\n'
-          + transcript
+          + 'action_items berupa tindak lanjut konkret beserta penanggung jawab dan tenggat bila disebutkan.'
+          + highlightBlock + '\n\n' + transcript
       }], { json: true });
       const notes = normalizeGeneratedNotes(parseJsonObject(response));
       const currentTitle = meetingsRef.current.find((meeting) => meeting.id === selectedMeetingId)?.title ?? '';
@@ -4929,6 +5016,27 @@ export default function App() {
     } else {
       pushToast('Transkrip siap. Klik "Sintesis Intel" pada panel catatan untuk membuat ringkasan eksekutif, poin pembahasan, dan tindak lanjut.', 'success');
     }
+  };
+
+  // Klik badge SYNC: tampilkan penyebab spesifik, lalu coba kirim ulang antrean.
+  const handleSyncBadgeClick = async () => {
+    if (!auth) {
+      pushToast('Login terlebih dahulu untuk sinkronisasi cloud.', 'warning');
+      return;
+    }
+    if (syncQueueCount === 0) {
+      pushToast(syncErrorDetail ? 'Sinkronisasi bermasalah: ' + syncErrorDetail : 'Tidak ada perubahan yang menunggu sinkronisasi.', syncErrorDetail ? 'warning' : 'info');
+      return;
+    }
+    pushToast(
+      syncErrorDetail
+        ? '⏳ ' + syncQueueCount + ' perubahan tertunda — penyebab: ' + syncErrorDetail
+        : '⏳ ' + syncQueueCount + ' perubahan menunggu. Mencoba sinkronisasi ulang...',
+      syncErrorDetail ? 'error' : 'info'
+    );
+    await flushSyncQueue().catch((error) => console.warn('Percobaan sinkronisasi ulang gagal:', error));
+    setSyncQueueCount(getSyncQueueLength());
+    setSyncErrorDetail(getSyncErrorDetail());
   };
 
   const handleSyncCloud = async () => {
@@ -5481,9 +5589,16 @@ export default function App() {
             <i /> {isOnline ? t('networkOnline') : t('networkOffline')}
           </span>
           {syncQueueCount > 0 && (
-            <span className="sync-queue-badge" title="Perubahan menunggu dikirim ke Supabase">
+            <button
+              type="button"
+              className="sync-queue-badge"
+              onClick={() => void handleSyncBadgeClick()}
+              title={syncErrorDetail
+                ? 'Sinkronisasi tertunda — klik untuk detail: ' + syncErrorDetail
+                : 'Perubahan menunggu dikirim ke Supabase — klik untuk mencoba ulang'}
+            >
               SYNC {syncQueueCount}
-            </span>
+            </button>
           )}
           <button
             type="button"
@@ -5493,7 +5608,16 @@ export default function App() {
           >
             🔄 Sinkronkan Cloud
           </button>
-          <span className="sync-status-badge" title="Status sinkronisasi cloud">☁️ Tersinkron</span>
+          <span
+            className={'sync-status-badge' + (syncQueueCount > 0 ? ' is-pending' : !isOnline ? ' is-offline' : '')}
+            title={syncQueueCount > 0 && syncErrorDetail ? 'Penyebab: ' + syncErrorDetail : 'Status sinkronisasi cloud'}
+          >
+            {syncQueueCount > 0
+              ? `⏳ Menunggu Sync (${syncQueueCount})`
+              : !isOnline
+                ? '📴 Offline — tersimpan lokal'
+                : '☁️ Tersinkron'}
+          </span>
           {installAvailable && (
             <button
               type="button"
@@ -5668,6 +5792,15 @@ export default function App() {
                         <Mic size={15} /> {t('startRecording')}
                       </button>
                     )}
+                    <button
+                      type="button"
+                      className={'mark-moment-button' + (segments.some((segment) => segment.isHighlight) ? ' has-mark' : '')}
+                      onClick={markMoment}
+                      disabled={!segments.length}
+                      title="Tandai segmen terbaru sebagai momen penting (⭐) agar diprioritaskan di Intelligence Brief"
+                    >
+                      ⭐ {language === 'id' ? 'Tandai Momen' : 'Mark Moment'}
+                    </button>
                     <button
                       type="button"
                       className="sync-audio-button"
@@ -5937,6 +6070,46 @@ export default function App() {
                     </div>
                   </div>
 
+                  {highlightedSegments.length > 0 && (
+                    <div className={'moments-panel' + (momentsOpen ? ' is-open' : '')}>
+                      <div className="moments-panel-head">
+                        <span className="moments-panel-title">
+                          ⭐ Panel Momen
+                          <span className="moments-count">{highlightedSegments.length}</span>
+                        </span>
+                        <button
+                          type="button"
+                          className="moments-panel-toggle"
+                          onClick={() => setMomentsOpen((open) => !open)}
+                          aria-expanded={momentsOpen}
+                        >
+                          {momentsOpen ? 'Sembunyikan' : 'Tampilkan'}
+                        </button>
+                      </div>
+                      {momentsOpen && (
+                        <ul className="moments-list">
+                          {highlightedSegments.map((segment) => (
+                            <li key={segment.id}>
+                              <button
+                                type="button"
+                                className="moments-item"
+                                onClick={() => jumpToSegment(segment.id)}
+                                title="Lompat ke bagian ini di transkrip"
+                              >
+                                <span className="moments-item-time">{segment.timestamp}</span>
+                                <span className="moments-item-body">
+                                  {segment.speaker && <span className="moments-item-speaker">{segment.speaker}</span>}
+                                  <span className="moments-item-text">{segment.text}</span>
+                                </span>
+                                <span className="moments-item-jump" aria-hidden="true">↓</span>
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+
                   {isRecording && (
                     <div className={`transcript-live-dock ${liveCaptionEnabled && LIVE_SPEECH_SUPPORTED ? 'is-live-speech' : ''}`}>
                       <span className="transcript-live-dock-label">
@@ -5972,8 +6145,23 @@ export default function App() {
                       {segments.length === 0 ? (
                         <div className="transcript-empty-state">{t('emptyTranscript')}</div>
                       ) : segments.map((segment) => (
-                        <div key={segment.id} className={`transcript-segment ${segment.isAmbiguous ? 'transcript-segment-ambiguous' : ''}`}>
-                          <span className="transcript-segment-time">{segment.timestamp}</span>
+                        <div
+                          key={segment.id}
+                          ref={(node) => { segmentRefs.current[segment.id] = node; }}
+                          className={`transcript-segment ${segment.isAmbiguous ? 'transcript-segment-ambiguous' : ''} ${segment.isHighlight ? 'transcript-segment-highlight' : ''} ${flashSegmentId === segment.id ? 'is-jump-target' : ''}`}
+                        >
+                          <button
+                            type="button"
+                            className="transcript-segment-time transcript-speaker-trigger"
+                            onClick={() => renameSpeaker(segment)}
+                            title="Klik untuk memberi atau mengubah nama pembicara"
+                          >
+                            {segment.timestamp}
+                            {segment.speaker ? ' · ' + segment.speaker : ' · + Pembicara'}
+                          </button>
+                          {segment.isHighlight && (
+                            <span className="transcript-highlight-badge" title="Momen penting — diprioritaskan di Intelligence Brief">⭐ Momen</span>
+                          )}
                           <span className="transcript-segment-text">{segment.text}</span>
                           {segment.isAmbiguous && (
                             <span className="transcript-confidence">{Math.round(segment.confidence * 100)}%</span>
@@ -6348,6 +6536,20 @@ export default function App() {
               </tbody>
             </table>
           </section>
+          {highlightedSegments.length > 0 && (
+            <section className="print-section">
+              <h2>4. Momen Penting (★)</h2>
+              <ul className="print-moments">
+                {highlightedSegments.map((segment) => (
+                  <li key={segment.id}>
+                    <span className="print-moment-time">{segment.timestamp}</span>
+                    {segment.speaker && <span className="print-moment-speaker">{segment.speaker}</span>}
+                    <span className="print-moment-text">{segment.text}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
           <footer className="print-footer">{t('createdWith')}</footer>
         </article>
       )}
