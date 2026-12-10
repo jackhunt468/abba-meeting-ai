@@ -2100,6 +2100,32 @@ const fetchMeetingByViewerCode = async (rawCode: string): Promise<Meeting | null
   return findLocalViewerMeeting(code);
 };
 
+const SMART_TITLE_MAX_WORDS = 6;
+
+// Judul dianggap belum layak bila kosong, terlalu pendek, atau hanya kode/angka.
+const needsSmartMeetingTitle = (title: string): boolean => {
+  const trimmed = (title ?? '').trim();
+  if (!trimmed) return true;
+  if (trimmed.length <= 4) return true;
+  return /^[\d\W_]+$/.test(trimmed);
+};
+
+// Ambil maksimal 6 kata pertama dari kalimat pembuka ringkasan eksekutif.
+const buildSmartMeetingTitle = (summary: string): string => {
+  const clean = (summary ?? '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  const firstSentence = clean.split(/[.!?]/)[0] ?? clean;
+  const words = firstSentence
+    .replace(/["'“”‘’()\[\]]/g, '')
+    .split(' ')
+    .filter(Boolean)
+    .slice(0, SMART_TITLE_MAX_WORDS);
+  let title = words.join(' ').replace(/[,;:\-–—]+$/, '').trim();
+  if (title.length > 70) title = title.slice(0, 70).trim();
+  if (!title) return '';
+  return title.charAt(0).toUpperCase() + title.slice(1);
+};
+
 const sanitizeFileName = (value: string) =>
   value.replace(/[\\/:*?"<>|]+/g, '-').replace(/\s+/g, '_').replace(/_+/g, '_').slice(0, 60) || 'Sesi';
 
@@ -2607,6 +2633,19 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem(OUTPUT_HISTORY_STORAGE, JSON.stringify(outputHistory.slice(0, 40)));
   }, [outputHistory]);
+
+  // Cegah tab tertutup/refresh tidak sengaja saat rekaman masih berjalan.
+  useEffect(() => {
+    if (!isRecording) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      // Sebagian browser lama tetap membutuhkan returnValue terisi.
+      event.returnValue = '';
+      return '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [isRecording]);
 
   useEffect(() => {
     if (!isRecording || transcriptMode !== 'review') return;
@@ -4670,13 +4709,21 @@ export default function App() {
           + transcript
       }], { json: true });
       const notes = normalizeGeneratedNotes(parseJsonObject(response));
+      const currentTitle = meetingsRef.current.find((meeting) => meeting.id === selectedMeetingId)?.title ?? '';
+      const smartTitle = needsSmartMeetingTitle(currentTitle)
+        ? buildSmartMeetingTitle(notes.executive_summary)
+        : '';
       updateMeeting(selectedMeetingId, {
         executive_summary: notes.executive_summary,
         key_points: notes.key_points,
         action_items: notes.action_items,
-        status: 'completed'
+        status: 'completed',
+        ...(smartTitle ? { title: smartTitle } : {})
       });
       pushToast('Sintesis intel selesai: ringkasan eksekutif, poin pembahasan, dan tindak lanjut diperbarui.', 'success');
+      if (smartTitle) {
+        pushToast('Judul rapat otomatis diperbarui: "' + smartTitle + '"', 'info');
+      }
     } catch (error) {
       reportAIError('Sintesis notula', error);
     } finally {
@@ -5528,7 +5575,14 @@ export default function App() {
 
       <div className="content-container">
         {selectedMeeting ? (
-          <div className="detail-view">
+          <div className={`detail-view ${!isOnline ? 'has-offline-banner' : ''}`}>
+            {!isOnline && (
+              <div className="offline-recording-banner" role="status" aria-live="polite">
+                {language === 'id'
+                  ? '⚠️ Koneksi internet terputus — Rekaman audio lokal (.m4a) tetap aman berjalan dan catatan akan otomatis tersinkron ke Cloud saat online kembali.'
+                  : '⚠️ Internet connection lost — Local audio recording (.m4a) keeps running safely and notes will sync to the Cloud automatically once you are back online.'}
+              </div>
+            )}
             <div className="detail-topbar">
               <button type="button" className="back-capsule" onClick={() => setSelectedMeetingId(null)}>
                 <ArrowLeft size={14} /> {t('back')}

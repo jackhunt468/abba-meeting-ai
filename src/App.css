@@ -3629,6 +3629,18 @@
   grid-template-rows: auto auto minmax(0, 1fr);
   gap: 8px;
 }
+.detail-view.has-offline-banner {
+  grid-template-rows: auto auto auto minmax(0, 1fr);
+}
+.offline-recording-banner {
+  padding: 6px 12px;
+  border: 1px solid rgba(234, 179, 8, 0.55);
+  border-radius: 8px;
+  background: rgba(250, 204, 21, 0.14);
+  color: #fde68a;
+  font-size: 0.72rem;
+  line-height: 1.35;
+}
 .detail-topbar {
   min-height: 28px;
   margin: 0;
