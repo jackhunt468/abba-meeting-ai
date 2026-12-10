@@ -1,10 +1,10 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useSyncExternalStore } from 'react';
 import { 
   Mic, Plus, Calendar, Clock, Sparkles, ArrowLeft, Square, 
   FileText, CheckCircle2, Circle, Copy, Check, 
   Share2, Download, Trash2, Search, Volume2, Tag, X, Send,
   Upload, Printer, ArchiveRestore, Archive, FileAudio, Settings as SettingsIcon,
-  ChevronDown, ChevronUp, ArrowDown
+  ChevronDown, ChevronUp, ArrowDown, AlertTriangle
 } from 'lucide-react';
 import './App.css';
 import {
@@ -725,6 +725,83 @@ const transcriptCorrectionToSegments = (value: string): TranscriptSegment[] => {
   return segments;
 };
 
+// ============================================================
+// Log diagnostik terpusat — dipakai semua modul aplikasi.
+// Disimpan di level modul agar fungsi di luar komponen React
+// (panggilan Gemini, sinkronisasi, penulisan file) tetap bisa mencatat.
+// ============================================================
+type DiagnosticLevel = 'error' | 'warning' | 'info';
+type DiagnosticModule = 'AI / Gemini' | 'Cloud Sync' | 'Audio & Lokal' | 'Impor & Ekspor' | 'UI / Runtime';
+
+interface DiagnosticLogEntry {
+  id: string;
+  timestamp: number;
+  level: DiagnosticLevel;
+  module: DiagnosticModule;
+  action: string;
+  message: string;
+  detail?: string;
+}
+
+interface DiagnosticLogInput {
+  level: DiagnosticLevel;
+  module: DiagnosticModule;
+  action: string;
+  message: string;
+  detail?: string;
+}
+
+const DIAGNOSTIC_MODULES: DiagnosticModule[] = [
+  'AI / Gemini',
+  'Cloud Sync',
+  'Audio & Lokal',
+  'Impor & Ekspor',
+  'UI / Runtime'
+];
+
+const DIAGNOSTIC_LOG_LIMIT = 80;
+const DIAGNOSTIC_DEDUPE_MS = 5_000;
+
+let diagnosticLogEntries: DiagnosticLogEntry[] = [];
+const diagnosticLogListeners = new Set<() => void>();
+const diagnosticDedupeAt = new Map<string, number>();
+
+const notifyDiagnosticLogListeners = () => {
+  for (const listener of diagnosticLogListeners) listener();
+};
+
+const appendDiagnosticLog = (input: DiagnosticLogInput): void => {
+  const message = input.message.trim() || 'Tanpa pesan';
+  const dedupeKey = input.module + '|' + message;
+  const now = Date.now();
+  // Deduplikasi singkat: error identik dalam 5 detik tidak ditambahkan lagi.
+  if (now - (diagnosticDedupeAt.get(dedupeKey) ?? 0) < DIAGNOSTIC_DEDUPE_MS) return;
+  diagnosticDedupeAt.set(dedupeKey, now);
+  diagnosticLogEntries = [{
+    id: now + '-' + Math.random().toString(36).slice(2, 7),
+    timestamp: now,
+    level: input.level,
+    module: input.module,
+    action: input.action,
+    message,
+    ...(input.detail ? { detail: input.detail.slice(0, 800) } : {})
+  }, ...diagnosticLogEntries].slice(0, DIAGNOSTIC_LOG_LIMIT);
+  notifyDiagnosticLogListeners();
+};
+
+const subscribeDiagnosticLogs = (listener: () => void) => {
+  diagnosticLogListeners.add(listener);
+  return () => { diagnosticLogListeners.delete(listener); };
+};
+
+const getDiagnosticLogSnapshot = () => diagnosticLogEntries;
+
+const clearDiagnosticLogs = () => {
+  diagnosticLogEntries = [];
+  diagnosticDedupeAt.clear();
+  notifyDiagnosticLogListeners();
+};
+
 class GeminiHttpError extends Error {
   readonly status: number;
 
@@ -800,6 +877,17 @@ const describeGeminiError = (error: unknown): string => {
   return humanizeGeminiErrorBody(message) || 'Gemini tidak merespons. Coba lagi beberapa saat lagi.';
 };
 
+// Ringkasan teknis singkat untuk bagian "detail" pada Panel Log Error.
+const describeDiagnosticError = (error: unknown): string => {
+  if (error instanceof GeminiHttpError) {
+    return 'HTTP ' + error.status + ' · ' + describeGeminiError(error);
+  }
+  if (error instanceof Error) {
+    return error.name + ': ' + error.message;
+  }
+  return String(error ?? 'tanpa detail');
+};
+
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
 interface GeminiCallOptions {
@@ -840,6 +928,13 @@ const geminiCooldownRemainingMs = () => Math.max(0, geminiCooldownUntil - Date.n
 
 const startGeminiCooldown = (ms = GEMINI_RATE_LIMIT_COOLDOWN_MS) => {
   geminiCooldownUntil = Math.max(geminiCooldownUntil, Date.now() + ms);
+  appendDiagnosticLog({
+    level: 'warning',
+    module: 'AI / Gemini',
+    action: 'Guard kuota Gemini',
+    message: 'Cooldown Gemini diaktifkan setelah HTTP 429.',
+    detail: 'Semua permintaan AI dijeda ' + Math.ceil(ms / 1000) + ' detik; rekaman & transkrip live tetap berjalan.'
+  });
 };
 
 const extractGeminiText = (result: unknown, modelName: string): string => {
@@ -900,6 +995,15 @@ const requestGeminiModel = async (
     const errorBody = await readGeminiErrorBody(response);
     lastError = new GeminiHttpError(response.status, `Gemini ${modelName} HTTP ${response.status}: ${errorBody}`);
     console.error(`[ABBA] Gemini ${modelName} gagal (HTTP ${response.status}):`, errorBody);
+    appendDiagnosticLog({
+      level: response.status === 429 ? 'warning' : 'error',
+      module: 'AI / Gemini',
+      action: 'Panggilan Gemini (' + modelName + ')',
+      message: response.status === 429
+        ? 'Gemini menolak permintaan karena batas kuota (HTTP 429).'
+        : 'Permintaan Gemini gagal (HTTP ' + response.status + ').',
+      detail: 'HTTP ' + response.status + ' · ' + humanizeGeminiErrorBody(errorBody)
+    });
     if (response.status === 429) startGeminiCooldown();
     if (!isRetryableGeminiStatus(response.status)) break;
   }
@@ -916,6 +1020,13 @@ const callGeminiV1Beta = async (
   const cooldownRemaining = geminiCooldownRemainingMs();
   if (cooldownRemaining > 0) {
     console.warn(`[ABBA] Panggilan Gemini dilewati: cooldown 429 masih ${Math.ceil(cooldownRemaining / 1000)} detik.`);
+    appendDiagnosticLog({
+      level: 'info',
+      module: 'AI / Gemini',
+      action: 'Guard cooldown',
+      message: 'Panggilan Gemini dilewati karena cooldown 429 masih berjalan.',
+      detail: 'Sisa cooldown: ' + Math.ceil(cooldownRemaining / 1000) + ' detik.'
+    });
     throw new GeminiCooldownError(cooldownRemaining);
   }
   const body = {
@@ -953,7 +1064,15 @@ const callGeminiV1Beta = async (
       failures.push(modelName + ': ' + message);
     }
   }
-  throw new Error(`Gemini tidak dapat memproses permintaan. ${failures.join(' | ') || 'Tidak ada model yang tersedia.'}`);
+  const summary = failures.join(' | ') || 'Tidak ada model yang tersedia.';
+  appendDiagnosticLog({
+    level: 'error',
+    module: 'AI / Gemini',
+    action: 'Rantai fallback model Gemini',
+    message: 'Semua model Gemini gagal memproses permintaan.',
+    detail: summary
+  });
+  throw new Error(`Gemini tidak dapat memproses permintaan. ${summary}`);
 };
 
 type FileKind = 'audio' | 'image' | 'pdf' | 'text' | 'office';
@@ -2363,6 +2482,9 @@ export default function App() {
   const [selectedMeetingId, setSelectedMeetingId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [toasts, setToasts] = useState<ToastEntry[]>([]);
+  const [showLogPanel, setShowLogPanel] = useState(false);
+  const [logFilter, setLogFilter] = useState<'all' | DiagnosticModule>('all');
+  const diagnosticLogs = useSyncExternalStore(subscribeDiagnosticLogs, getDiagnosticLogSnapshot);
 
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
@@ -2631,7 +2753,64 @@ export default function App() {
     }, 4500);
   }, []);
 
+  // Error runtime yang tidak tertangkap (render/handler async) tetap tercatat
+  // di Panel Log Error agar mudah ditelusuri.
+  useEffect(() => {
+    const handleWindowError = (event: ErrorEvent) => {
+      appendDiagnosticLog({
+        level: 'error',
+        module: 'UI / Runtime',
+        action: 'window.onerror',
+        message: event.message || 'Kesalahan runtime tidak dikenal.',
+        detail: [event.filename, event.lineno ? 'baris ' + event.lineno : '', event.error instanceof Error ? event.error.stack ?? '' : '']
+          .filter(Boolean).join(' · ')
+      });
+    };
+    const handleRejection = (event: PromiseRejectionEvent) => {
+      appendDiagnosticLog({
+        level: 'error',
+        module: 'UI / Runtime',
+        action: 'unhandledrejection',
+        message: 'Promise ditolak tanpa penanganan.',
+        detail: describeDiagnosticError(event.reason)
+      });
+    };
+    window.addEventListener('error', handleWindowError);
+    window.addEventListener('unhandledrejection', handleRejection);
+    return () => {
+      window.removeEventListener('error', handleWindowError);
+      window.removeEventListener('unhandledrejection', handleRejection);
+    };
+  }, []);
+
+  // Setiap perubahan status error antrean Supabase dicatat sekali di Panel Log.
+  useEffect(() => {
+    if (!syncErrorDetail) return;
+    appendDiagnosticLog({
+      level: 'error',
+      module: 'Cloud Sync',
+      action: 'Antrean sinkronisasi Supabase',
+      message: 'Sinkronisasi cloud gagal; perubahan tetap tersimpan lokal.',
+      detail: syncErrorDetail
+    });
+  }, [syncErrorDetail]);
+
+  useEffect(() => {
+    if (!authError) return;
+    appendDiagnosticLog({
+      level: 'error',
+      module: 'UI / Runtime',
+      action: 'Gerbang akses',
+      message: 'Gerbang akses gagal dimuat.',
+      detail: authError
+    });
+  }, [authError]);
+
   const localSaveReady = Boolean(outputFolderHandle) || autoLocalSaveEnabled;
+  const errorLogCount = diagnosticLogs.filter((entry) => entry.level !== 'info').length;
+  const filteredDiagnosticLogs = logFilter === 'all'
+    ? diagnosticLogs
+    : diagnosticLogs.filter((entry) => entry.module === logFilter);
   const selectedMeeting = meetings.find((meeting) => meeting.id === selectedMeetingId) ?? null;
   const executiveSummary = selectedMeeting?.executive_summary ?? '';
   const keyPoints = selectedMeeting?.key_points ?? [];
@@ -3508,6 +3687,13 @@ export default function App() {
   const reportAIError = useCallback((context: string, error: unknown) => {
     console.error(`[ABBA] ${context} gagal:`, error);
     if (error instanceof GeminiKeyMissingError || /kunci gemini/i.test(error instanceof Error ? error.message : '')) {
+      appendDiagnosticLog({
+        level: 'warning',
+        module: 'AI / Gemini',
+        action: context,
+        message: 'Gemini API Key belum tersedia.',
+        detail: describeDiagnosticError(error)
+      });
       pushToast(GEMINI_KEY_MISSING_MESSAGE, 'warning');
       setShowSettingsModal(true);
       return;
@@ -3515,6 +3701,13 @@ export default function App() {
     // Cooldown 429 bukan kegagalan baru: tampilkan sekali sebagai peringatan,
     // lalu diamkan seluruh banner lain selama jendela cooldown.
     if (error instanceof GeminiCooldownError) {
+      appendDiagnosticLog({
+        level: 'warning',
+        module: 'AI / Gemini',
+        action: context,
+        message: 'Permintaan AI dijeda karena cooldown HTTP 429.',
+        detail: describeDiagnosticError(error)
+      });
       const now = Date.now();
       if (lastAiErrorRef.current.message === 'cooldown') return;
       lastAiErrorRef.current = { message: 'cooldown', at: now };
@@ -3522,6 +3715,13 @@ export default function App() {
       return;
     }
     const message = describeGeminiError(error);
+    appendDiagnosticLog({
+      level: 'error',
+      module: 'AI / Gemini',
+      action: context,
+      message,
+      detail: describeDiagnosticError(error)
+    });
     const now = Date.now();
     // Banner identik dalam 60 detik terakhir ditekan agar tidak menumpuk.
     if (lastAiErrorRef.current.message === message && now - lastAiErrorRef.current.at < 60_000) {
@@ -3650,8 +3850,15 @@ export default function App() {
       };
       analyserFrameRef.current = window.requestAnimationFrame(tick);
     } catch (error) {
-      console.error('Audio meter tidak tersedia:', error);
-    }
+              console.error('Audio meter tidak tersedia:', error);
+        appendDiagnosticLog({
+          level: 'warning',
+          module: 'Audio & Lokal',
+          action: 'Audio meter',
+          message: 'Visualisasi spektrum mikrofon tidak tersedia.',
+          detail: describeDiagnosticError(error)
+        });
+      }
   };
 
   const stopMeter = () => {
@@ -3681,6 +3888,13 @@ export default function App() {
         }
       } catch (error) {
         console.error('Penulisan ke folder output gagal, beralih ke unduhan:', error);
+        appendDiagnosticLog({
+          level: 'warning',
+          module: 'Audio & Lokal',
+          action: 'Simpan ke folder output',
+          message: 'Penulisan file ke folder lokal gagal; beralih ke unduhan.',
+          detail: describeDiagnosticError(error)
+        });
       }
     }
     for (const file of files) {
@@ -3688,6 +3902,13 @@ export default function App() {
         downloadBlobFile(file.data, file.name);
       } catch (error) {
         console.error('Unduhan file gagal:', error);
+        appendDiagnosticLog({
+          level: 'error',
+          module: 'Audio & Lokal',
+          action: 'Unduh file',
+          message: 'Berkas gagal diunduh ke perangkat.',
+          detail: file.name + ' · ' + describeDiagnosticError(error)
+        });
       }
     }
     return null;
@@ -3731,6 +3952,13 @@ export default function App() {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error ?? 'gagal menulis file');
       console.error('Auto-save rekaman ke folder gagal:', error);
+      appendDiagnosticLog({
+        level: 'error',
+        module: 'Audio & Lokal',
+        action: 'Auto-save rekaman (.m4a)',
+        message: 'Rekaman gagal ditulis ke folder lokal.',
+        detail: fileName + ' · ' + message
+      });
       pushToast('⚠️ Gagal menyimpan ke folder lokal: ' + message + '. Klik badge "Simpan Lokal" untuk menyegarkan izin folder.', 'warning');
       return null;
     }
@@ -3753,6 +3981,13 @@ export default function App() {
         if (mp3 && mp3.size > 0) blob = mp3;
       } catch (error) {
         console.error('[ABBA] Konversi audio gagal, rekaman asli tetap disimpan:', error);
+        appendDiagnosticLog({
+          level: 'warning',
+          module: 'Audio & Lokal',
+          action: 'Konversi audio',
+          message: 'Konversi audio gagal; rekaman asli tetap disimpan.',
+          detail: describeDiagnosticError(error)
+        });
         blob = rawBlob;
       }
     }
@@ -4515,6 +4750,13 @@ export default function App() {
         setMicPermission('denied');
       }
       setRecordingError(error instanceof Error ? error.message : 'Mikrofon tidak dapat diakses.');
+      appendDiagnosticLog({
+        level: 'error',
+        module: 'Audio & Lokal',
+        action: 'Mulai rekaman',
+        message: 'Perekaman tidak dapat dimulai.',
+        detail: describeDiagnosticError(error)
+      });
     } finally {
       recordingStartingRef.current = false;
     }
@@ -5075,6 +5317,13 @@ export default function App() {
           break;
         }
         console.error('Ingest file gagal:', item.file.name, error);
+        appendDiagnosticLog({
+          level: 'error',
+          module: 'Impor & Ekspor',
+          action: 'Impor file: ' + item.file.name,
+          message: 'Berkas gagal diproses menjadi transkrip.',
+          detail: describeDiagnosticError(error)
+        });
         failedCount += 1;
         update({
           status: 'error',
@@ -5115,7 +5364,16 @@ export default function App() {
         : '⏳ ' + syncQueueCount + ' perubahan menunggu. Mencoba sinkronisasi ulang...',
       syncErrorDetail ? 'error' : 'info'
     );
-    await flushSyncQueue().catch((error) => console.warn('Percobaan sinkronisasi ulang gagal:', error));
+    await flushSyncQueue().catch((error) => {
+      console.warn('Percobaan sinkronisasi ulang gagal:', error);
+      appendDiagnosticLog({
+        level: 'warning',
+        module: 'Cloud Sync',
+        action: 'Kirim ulang antrean sync',
+        message: 'Percobaan sinkronisasi ulang gagal.',
+        detail: describeDiagnosticError(error)
+      });
+    });
     setSyncQueueCount(getSyncQueueLength());
     setSyncErrorDetail(getSyncErrorDetail());
   };
@@ -5152,6 +5410,13 @@ export default function App() {
       pushToast('☁️ Tersinkron — riwayat cloud dimuat.', 'success');
     } catch (error) {
       console.error('Sinkronisasi cloud gagal:', error);
+      appendDiagnosticLog({
+        level: 'error',
+        module: 'Cloud Sync',
+        action: 'Sinkronkan Cloud',
+        message: 'Gagal memuat riwayat rapat dari Supabase.',
+        detail: describeDiagnosticError(error)
+      });
       pushToast('Gagal sinkronisasi cloud.', 'error');
     }
   };
@@ -5263,6 +5528,13 @@ export default function App() {
       pushToast(cleared > 0 ? `${cleared} audio lama dibersihkan.` : t('storageNoAudio'), 'info');
     } catch (error) {
       console.error('Pembersihan audio lama gagal:', error);
+      appendDiagnosticLog({
+        level: 'warning',
+        module: 'Audio & Lokal',
+        action: 'Bersihkan audio lama',
+        message: 'Audio lama gagal dibersihkan dari penyimpanan lokal.',
+        detail: describeDiagnosticError(error)
+      });
       pushToast('Audio lama gagal dibersihkan.', 'error');
     }
   };
@@ -5291,6 +5563,13 @@ export default function App() {
       pushToast(folderName ? t('folderSelected') + ' ' + folderName : t('backup'), 'success');
     } catch (error) {
       console.error('Backup gagal:', error);
+      appendDiagnosticLog({
+        level: 'error',
+        module: 'Impor & Ekspor',
+        action: 'Backup rapat',
+        message: 'Berkas backup gagal dibuat.',
+        detail: describeDiagnosticError(error)
+      });
       pushToast('Backup gagal dibuat.', 'error');
     }
   };
@@ -5326,6 +5605,13 @@ export default function App() {
       pushToast(t('restore'), 'success');
     } catch (error) {
       console.error('Restore gagal:', error);
+      appendDiagnosticLog({
+        level: 'error',
+        module: 'Impor & Ekspor',
+        action: 'Restore backup',
+        message: 'Berkas backup gagal dipulihkan.',
+        detail: describeDiagnosticError(error)
+      });
       pushToast(error instanceof Error ? error.message : 'Restore gagal.', 'error');
     }
   };
@@ -5376,7 +5662,46 @@ export default function App() {
   };
 
   const printMeetingNotes = () => {
-    window.print();
+    try {
+      window.print();
+    } catch (error) {
+      console.error('Ekspor PDF gagal:', error);
+      appendDiagnosticLog({
+        level: 'error',
+        module: 'Impor & Ekspor',
+        action: 'Ekspor PDF',
+        message: 'Dialog cetak/Ekspor PDF gagal dibuka.',
+        detail: describeDiagnosticError(error)
+      });
+      pushToast('Ekspor PDF gagal dibuka pada perangkat ini.', 'error');
+    }
+  };
+
+  // Format teks rapi untuk ditempel ke laporan bug / chat dukungan.
+  const copyAllDiagnosticLogs = async () => {
+    if (!diagnosticLogs.length) {
+      pushToast('Belum ada log untuk disalin.', 'info');
+      return;
+    }
+    const header = [
+      '=== ABBA Smart Meeting — Panel Log Error ===',
+      'Diekspor: ' + new Date().toLocaleString('id-ID'),
+      'Total: ' + diagnosticLogs.length + ' log (' + errorLogCount + ' error/peringatan)',
+      ''
+    ].join('\n');
+    const body = diagnosticLogs.map((entry) => {
+      const time = new Date(entry.timestamp).toLocaleString('id-ID');
+      return '[' + time + '] [' + entry.level.toUpperCase() + '] [' + entry.module + '] ' + entry.action
+        + '\n  ' + entry.message
+        + (entry.detail ? '\n  Detail: ' + entry.detail : '');
+    }).join('\n\n');
+    try {
+      await navigator.clipboard.writeText(header + body);
+      pushToast('Semua log disalin ke clipboard.', 'success');
+    } catch (error) {
+      console.error('Log gagal disalin:', error);
+      pushToast('Log gagal disalin ke clipboard.', 'error');
+    }
   };
 
   if (!authReady) {
@@ -5725,6 +6050,15 @@ export default function App() {
             title="Panduan interaktif penggunaan aplikasi"
           >
             ? Panduan
+          </button>
+          <button
+            type="button"
+            className={'action-pill log-badge-btn' + (errorLogCount > 0 ? ' has-alerts' : '')}
+            onClick={() => setShowLogPanel(true)}
+            title="Buka Panel Log Error terpusat"
+            aria-haspopup="dialog"
+          >
+            <AlertTriangle size={14} /> Log Error ({errorLogCount})
           </button>
           <button
             type="button"
@@ -7118,6 +7452,101 @@ export default function App() {
               </button>
               <button type="button" onClick={downloadCustomTextFile} className="action-pill pill-primary" style={{ flex: 1, justifyContent: 'center' }}>
                 <Download size={14} /> <span>{t('downloadText')}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showLogPanel && (
+        <div className="modal-backdrop-blur" onClick={() => setShowLogPanel(false)}>
+          <div
+            className="glass-modal log-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Panel Log Error"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="modal-header log-panel-header">
+              <AlertTriangle size={18} color="#f59e0b" />
+              <h4>Panel Log Error</h4>
+              <span className="log-total-badge">{diagnosticLogs.length} log</span>
+              <button type="button" className="log-close-button" aria-label={t('close')} onClick={() => setShowLogPanel(false)}>
+                <X size={18} />
+              </button>
+            </div>
+            <p className="modal-desc log-panel-desc">
+              Pantau error per modul aplikasi: panggilan AI, sinkronisasi cloud, audio lokal, impor/ekspor, dan runtime UI.
+              Log terbaru disimpan maksimal {DIAGNOSTIC_LOG_LIMIT} baris.
+            </p>
+
+            <div className="log-filter-chips" role="group" aria-label="Filter modul log">
+              <button
+                type="button"
+                className={'log-chip' + (logFilter === 'all' ? ' is-active' : '')}
+                aria-pressed={logFilter === 'all'}
+                onClick={() => setLogFilter('all')}
+              >
+                Semua ({diagnosticLogs.length})
+              </button>
+              {DIAGNOSTIC_MODULES.map((moduleName) => {
+                const count = diagnosticLogs.filter((entry) => entry.module === moduleName).length;
+                return (
+                  <button
+                    key={moduleName}
+                    type="button"
+                    className={'log-chip' + (logFilter === moduleName ? ' is-active' : '')}
+                    aria-pressed={logFilter === moduleName}
+                    onClick={() => setLogFilter(moduleName)}
+                  >
+                    {moduleName} ({count})
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="log-list">
+              {filteredDiagnosticLogs.length === 0 ? (
+                <div className="log-empty-state">
+                  {diagnosticLogs.length === 0
+                    ? 'Belum ada log. Error yang terjadi akan otomatis muncul di sini.'
+                    : 'Tidak ada log pada modul ini.'}
+                </div>
+              ) : filteredDiagnosticLogs.map((entry) => (
+                <article key={entry.id} className={'log-entry log-level-' + entry.level}>
+                  <div className="log-entry-top">
+                    <span className={'log-level-badge log-badge-' + entry.level}>{entry.level.toUpperCase()}</span>
+                    <span className="log-module-badge">{entry.module}</span>
+                    <span className="log-time">
+                      {new Date(entry.timestamp).toLocaleTimeString(language === 'id' ? 'id-ID' : 'en-US', { hour12: false })}
+                    </span>
+                  </div>
+                  <div className="log-action">{entry.action}</div>
+                  <p className="log-message">{entry.message}</p>
+                  {entry.detail && (
+                    <details className="log-detail">
+                      <summary>Detail teknis</summary>
+                      <pre>{entry.detail}</pre>
+                    </details>
+                  )}
+                </article>
+              ))}
+            </div>
+
+            <div className="log-footer">
+              <button type="button" className="log-btn" onClick={() => void copyAllDiagnosticLogs()} disabled={!diagnosticLogs.length}>
+                <Copy size={14} /> Salin Semua Log
+              </button>
+              <button
+                type="button"
+                className="log-btn log-btn-danger"
+                onClick={() => { clearDiagnosticLogs(); pushToast('Panel Log Error dibersihkan.', 'info'); }}
+                disabled={!diagnosticLogs.length}
+              >
+                <Trash2 size={14} /> Bersihkan Log
+              </button>
+              <button type="button" className="log-btn log-btn-close" onClick={() => setShowLogPanel(false)}>
+                Tutup
               </button>
             </div>
           </div>

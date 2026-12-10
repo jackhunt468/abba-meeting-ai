@@ -5662,3 +5662,274 @@
     display: block;
   }
 }
+
+/* ============================================================
+   Panel Log Error terpusat
+   ============================================================ */
+.log-badge-btn {
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.08);
+}
+.log-badge-btn.has-alerts {
+  border-color: rgba(239, 68, 68, 0.55);
+  color: #fecaca;
+  background: rgba(239, 68, 68, 0.16);
+  box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.2);
+}
+.log-badge-btn.has-alerts:hover {
+  background: rgba(239, 68, 68, 0.24);
+}
+
+.log-panel {
+  max-width: 780px;
+  width: min(94vw, 780px);
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.log-panel-header {
+  margin-bottom: 0;
+  flex-wrap: wrap;
+}
+.log-panel-header h4 {
+  flex: 1;
+}
+.log-total-badge {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: #94a3b8;
+  background: rgba(148, 163, 184, 0.12);
+  border-radius: 9999px;
+  padding: 3px 10px;
+}
+.log-close-button {
+  background: transparent;
+  border: none;
+  color: #94a3b8;
+  cursor: pointer;
+  display: inline-flex;
+  padding: 2px;
+}
+.log-close-button:hover {
+  color: #fff;
+}
+.log-panel-desc {
+  margin: 0;
+  flex-shrink: 0;
+}
+
+.log-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.log-chip {
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: #cbd5e1;
+  border-radius: 9999px;
+  padding: 5px 12px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.log-chip:hover {
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #e2e8f0;
+}
+.log-chip.is-active {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.65);
+  color: #7dd3fc;
+}
+
+.log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  padding-right: 4px;
+  min-height: 120px;
+  flex: 1;
+}
+.log-list::-webkit-scrollbar {
+  width: 8px;
+}
+.log-list::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.3);
+  border-radius: 9999px;
+}
+.log-empty-state {
+  color: #64748b;
+  font-size: 0.82rem;
+  text-align: center;
+  padding: 2.5rem 1rem;
+  border: 1px dashed rgba(148, 163, 184, 0.25);
+  border-radius: 14px;
+}
+
+.log-entry {
+  background: #0b1220;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  border-left-width: 4px;
+  border-radius: 12px;
+  padding: 0.7rem 0.85rem;
+}
+.log-level-error {
+  border-left-color: #ef4444;
+}
+.log-level-warning {
+  border-left-color: #f59e0b;
+}
+.log-level-info {
+  border-left-color: #38bdf8;
+}
+
+.log-entry-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+.log-level-badge,
+.log-module-badge {
+  font-size: 0.62rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  border-radius: 9999px;
+  padding: 2px 8px;
+}
+.log-badge-error {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
+}
+.log-badge-warning {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fcd34d;
+}
+.log-badge-info {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+}
+.log-module-badge {
+  background: rgba(148, 163, 184, 0.12);
+  color: #cbd5e1;
+}
+.log-time {
+  margin-left: auto;
+  font-size: 0.68rem;
+  color: #64748b;
+  font-variant-numeric: tabular-nums;
+}
+.log-action {
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: #e2e8f0;
+  word-break: break-word;
+}
+.log-message {
+  margin: 2px 0 0;
+  font-size: 0.8rem;
+  color: #94a3b8;
+  line-height: 1.45;
+  word-break: break-word;
+}
+.log-detail {
+  margin-top: 6px;
+}
+.log-detail summary {
+  cursor: pointer;
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: #38bdf8;
+  list-style: none;
+}
+.log-detail summary::-webkit-details-marker {
+  display: none;
+}
+.log-detail summary::before {
+  content: '▸ ';
+}
+.log-detail[open] summary::before {
+  content: '▾ ';
+}
+.log-detail pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  background: #060b16;
+  border: 1px solid rgba(148, 163, 184, 0.15);
+  border-radius: 8px;
+  color: #cbd5e1;
+  font-size: 0.7rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow: auto;
+}
+
+.log-footer {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  border-top: 1px solid rgba(148, 163, 184, 0.15);
+  padding-top: 0.85rem;
+  flex-shrink: 0;
+}
+.log-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(56, 189, 248, 0.12);
+  color: #7dd3fc;
+  border-radius: 9999px;
+  padding: 7px 14px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.log-btn:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.2);
+}
+.log-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.log-btn-danger {
+  border-color: rgba(239, 68, 68, 0.4);
+  background: rgba(239, 68, 68, 0.12);
+  color: #fca5a5;
+}
+.log-btn-danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.2);
+}
+.log-btn-close {
+  margin-left: auto;
+  border-color: rgba(148, 163, 184, 0.3);
+  background: rgba(148, 163, 184, 0.1);
+  color: #cbd5e1;
+}
+.log-btn-close:hover:not(:disabled) {
+  background: rgba(148, 163, 184, 0.18);
+}
+
+@media (max-width: 640px) {
+  .log-panel {
+    width: 94vw;
+    padding: 1.15rem;
+    max-height: 92vh;
+  }
+  .log-btn {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+  .log-btn-close {
+    margin-left: 0;
+  }
+}
