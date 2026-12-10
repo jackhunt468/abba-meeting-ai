@@ -2267,6 +2267,7 @@ export default function App() {
 
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [openSettingsAccordion, setOpenSettingsAccordion] = useState<string | null>(null);
   const [showShareModal, setShowShareModal] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newDesc, setNewDesc] = useState('');
@@ -6139,310 +6140,341 @@ export default function App() {
               </button>
             </div>
 
-            <div className={`settings-grid ${auth.role === 'MASTER' ? 'has-token-manager' : ''}`}>
-              <div className="settings-main-column">
-                <section className="settings-section">
-                  <label className="api-key-label" htmlFor="app-language">{t('language')}</label>
-                  <select
-                    id="app-language"
-                    className="modal-input settings-select"
-                    value={language}
-                    onChange={(event) => setLanguage(event.target.value as AppLanguage)}
-                  >
-                    <option value="id">{t('indonesian')}</option>
-                    <option value="en">{t('english')}</option>
-                  </select>
-                </section>
-
-                <section className="settings-section">
-                  <div className="settings-section-heading">
-                    <label className="api-key-label" htmlFor="gemini-api-key">{t('geminiKey')}</label>
-                    <span className={`settings-key-status ${geminiApiKey ? 'is-active' : ''}`}>
-                      <i /> {geminiApiKey ? t('keyActive') : t('keyInactive')}
-                    </span>
+            <div className="settings-accordion">
+              <div className="accordion-card">
+                <button type="button" className="accordion-header" onClick={() => setOpenSettingsAccordion(openSettingsAccordion === 'ai' ? null : 'ai')}>
+                  <span className="accordion-title">🔑 Koneksi AI & Gemini API Key</span>
+                  <ChevronDown size={16} className={`accordion-chevron ${openSettingsAccordion === 'ai' ? 'is-open' : ''}`} />
+                </button>
+                {openSettingsAccordion === 'ai' && (
+                  <div className="accordion-body">
+                    <section className="settings-section">
+                      <label className="api-key-label" htmlFor="app-language">{t('language')}</label>
+                      <select
+                        id="app-language"
+                        className="modal-input settings-select"
+                        value={language}
+                        onChange={(event) => setLanguage(event.target.value as AppLanguage)}
+                      >
+                        <option value="id">{t('indonesian')}</option>
+                        <option value="en">{t('english')}</option>
+                      </select>
+                    </section>
+                    <section className="settings-section">
+                      <div className="settings-section-heading">
+                        <label className="api-key-label" htmlFor="gemini-api-key">{t('geminiKey')}</label>
+                        <span className={`settings-key-status ${geminiApiKey ? 'is-active' : ''}`}>
+                          <i /> {geminiApiKey ? t('keyActive') : t('keyInactive')}
+                        </span>
+                      </div>
+                      <input
+                        id="gemini-api-key"
+                        className="modal-input"
+                        type="password"
+                        autoComplete="new-password"
+                        placeholder={geminiApiKey ? t('keyPlaceholderSet') : t('keyPlaceholderEmpty')}
+                        value={apiKeyDraft}
+                        onChange={(event) => setApiKeyDraft(event.target.value)}
+                      />
+                      <p className="settings-help">{t('keyHelp')}</p>
+                      <div className="settings-inline-actions">
+                        {geminiApiKey && (
+                          <button type="button" className="btn-key-remove" onClick={removeGeminiApiKey}>{t('removeKey')}</button>
+                        )}
+                        <button type="button" className="btn-modal-save" onClick={saveGeminiApiKey}>{t('saveKey')}</button>
+                      </div>
+                    </section>
                   </div>
-                  <input
-                    id="gemini-api-key"
-                    className="modal-input"
-                    type="password"
-                    autoComplete="new-password"
-                    placeholder={geminiApiKey ? t('keyPlaceholderSet') : t('keyPlaceholderEmpty')}
-                    value={apiKeyDraft}
-                    onChange={(event) => setApiKeyDraft(event.target.value)}
-                  />
-                  <p className="settings-help">{t('keyHelp')}</p>
-                  <div className="settings-inline-actions">
-                    {geminiApiKey && (
-                      <button type="button" className="btn-key-remove" onClick={removeGeminiApiKey}>{t('removeKey')}</button>
-                    )}
-                    <button type="button" className="btn-modal-save" onClick={saveGeminiApiKey}>{t('saveKey')}</button>
-                  </div>
-                </section>
-
-                <section className="settings-section">
-                  <div className="settings-data-actions">
-                    <button type="button" className="settings-data-button" onClick={() => void backupMeetings()}>
-                      <Archive size={15} /> {t('backup')}
-                    </button>
-                    <button type="button" className="settings-data-button" onClick={() => backupRestoreRef.current?.click()}>
-                      <ArchiveRestore size={15} /> {t('restore')}
-                    </button>
-                    <input
-                      ref={backupRestoreRef}
-                      type="file"
-                      accept="application/json"
-                      className="visually-hidden"
-                      onChange={(event) => {
-                        const file = event.target.files?.[0];
-                        if (file) void restoreFromBackup(file);
-                        event.target.value = '';
-                      }}
-                    />
-                  </div>
-                </section>
+                )}
               </div>
 
               {auth.role === 'MASTER' && (
-                <section className="settings-section token-manager settings-admin-column">
-                  <h5>Kelola Token Akses</h5>
-                  <label className="api-key-label" htmlFor="new-token-code">Nama / Kode Token</label>
-                  <div className="token-code-input">
-                    <input
-                      id="new-token-code"
-                      className="modal-input"
-                      value={newTokenCode}
-                      onChange={(event) => setNewTokenCode(event.target.value)}
-                      placeholder="Contoh: TIM-B3"
-                      autoComplete="off"
-                      maxLength={32}
-                    />
-                    <button type="button" className="token-random-button" onClick={() => setNewTokenCode(generateRandomAccessToken())}>
-                      Acak
-                    </button>
-                  </div>
-                  <select
-                    className="modal-input settings-select token-duration-select"
-                    value={newTokenDuration}
-                    onChange={(event) => setNewTokenDuration(event.target.value as 'never' | '7' | '30')}
-                    aria-label="Masa berlaku token baru"
-                  >
-                    <option value="never">Tanpa Batas</option>
-                    <option value="7">7 Hari</option>
-                    <option value="30">30 Hari</option>
-                  </select>
-                  <button type="button" className="settings-data-button token-generate-button" onClick={() => void createAccessToken()}>
-                    + Simpan Token
+                <div className="accordion-card">
+                  <button type="button" className="accordion-header" onClick={() => setOpenSettingsAccordion(openSettingsAccordion === 'cloud' ? null : 'cloud')}>
+                    <span className="accordion-title">☁️ Sinkronisasi Cloud & Akun Lintas Perangkat</span>
+                    <ChevronDown size={16} className={`accordion-chevron ${openSettingsAccordion === 'cloud' ? 'is-open' : ''}`} />
                   </button>
-                  {generatedToken && (
-                    <div className="token-once-banner" role="status">
-                      <strong>Simpan kode sekarang — hanya hash yang disimpan</strong>
-                      <code>{generatedToken}</code>
-                      <button type="button" onClick={() => void copyGeneratedToken(generatedToken)}>Salin</button>
+                  {openSettingsAccordion === 'cloud' && (
+                    <div className="accordion-body">
+                      <section className="settings-section token-manager settings-admin-column">
+                        <h5>Kelola Token Akses</h5>
+                        <label className="api-key-label" htmlFor="new-token-code">Nama / Kode Token</label>
+                        <div className="token-code-input">
+                          <input
+                            id="new-token-code"
+                            className="modal-input"
+                            value={newTokenCode}
+                            onChange={(event) => setNewTokenCode(event.target.value)}
+                            placeholder="Contoh: TIM-B3"
+                            autoComplete="off"
+                            maxLength={32}
+                          />
+                          <button type="button" className="token-random-button" onClick={() => setNewTokenCode(generateRandomAccessToken())}>
+                            Acak
+                          </button>
+                        </div>
+                        <select
+                          className="modal-input settings-select token-duration-select"
+                          value={newTokenDuration}
+                          onChange={(event) => setNewTokenDuration(event.target.value as 'never' | '7' | '30')}
+                          aria-label="Masa berlaku token baru"
+                        >
+                          <option value="never">Tanpa Batas</option>
+                          <option value="7">7 Hari</option>
+                          <option value="30">30 Hari</option>
+                        </select>
+                        <button type="button" className="settings-data-button token-generate-button" onClick={() => void createAccessToken()}>
+                          + Simpan Token
+                        </button>
+                        {generatedToken && (
+                          <div className="token-once-banner" role="status">
+                            <strong>Simpan kode sekarang — hanya hash yang disimpan</strong>
+                            <code>{generatedToken}</code>
+                            <button type="button" onClick={() => void copyGeneratedToken(generatedToken)}>Salin</button>
+                          </div>
+                        )}
+                        <div className="token-list">
+                          {registry.map((record) => {
+                            const protectedSession = record.id === auth.id
+                              || (record.role === 'MASTER' && record.active && activeMasterCount <= 1);
+                            return (
+                              <div className="token-list-item" key={record.id}>
+                                <div>
+                                  <strong>{record.label}</strong>
+                                  <span>{record.role} · {record.expiresAt ? new Date(record.expiresAt).toLocaleDateString() : 'Tanpa batas'} · {record.active ? 'Aktif' : 'Nonaktif'}</span>
+                                </div>
+                                {protectedSession
+                                  ? <span className="token-session-badge">SESI AKTIF</span>
+                                  : (
+                                    <div className="token-row-actions">
+                                      <button type="button" onClick={() => toggleAccessToken(record.id)}>
+                                        {record.active ? 'Nonaktifkan' : 'Aktifkan'}
+                                      </button>
+                                      <button type="button" onClick={() => removeAccessToken(record.id)}>Hapus</button>
+                                    </div>
+                                  )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                        <div className="master-token-rotation">
+                          <h5>Ubah Token Master</h5>
+                          <label className="api-key-label" htmlFor="master-token-replacement">Kode token Master baru</label>
+                          <input
+                            id="master-token-replacement"
+                            className="modal-input"
+                            type="password"
+                            autoComplete="new-password"
+                            value={masterTokenDraft}
+                            onChange={(event) => setMasterTokenDraft(event.target.value)}
+                            placeholder="Masukkan kode pribadi baru"
+                          />
+                          <button type="button" className="settings-data-button token-generate-button" onClick={() => void rotateCurrentMasterToken()}>
+                            Ubah Token Master
+                          </button>
+                          {rotatedMasterToken && (
+                            <div className="token-once-banner" role="status">
+                              <strong>Salin token Master sekarang — kode tidak disimpan dalam bentuk teks biasa</strong>
+                              <code>{rotatedMasterToken}</code>
+                              <button type="button" onClick={() => void copyGeneratedToken(rotatedMasterToken)}>Salin</button>
+                            </div>
+                          )}
+                        </div>
+                        <div className="master-token-rotation">
+                          <h5>Master Recovery Key</h5>
+                          <p className="settings-help">
+                            Cadangan darurat bila token Master hilang. Kode hanya ditampilkan sekali;
+                            yang tersimpan hanya hash SHA-256-nya.
+                          </p>
+                          <button
+                            type="button"
+                            className="settings-data-button token-generate-button"
+                            onClick={() => void createRecoveryKey()}
+                          >
+                            Buat / Ganti Recovery Key
+                          </button>
+                          {recoveryKeyPreview && (
+                            <div className="token-once-banner" role="status">
+                              <strong>Simpan Master Recovery Key sekarang — kode tidak dapat ditampilkan lagi</strong>
+                              <code>{recoveryKeyPreview}</code>
+                              <button type="button" onClick={() => void copyGeneratedToken(recoveryKeyPreview)}>Salin</button>
+                            </div>
+                          )}
+                        </div>
+                        {tokenManagerError && <p className="token-manager-error" role="alert">{tokenManagerError}</p>}
+                      </section>
                     </div>
                   )}
-
-                  <div className="token-list">
-                    {registry.map((record) => {
-                      const protectedSession = record.id === auth.id
-                        || (record.role === 'MASTER' && record.active && activeMasterCount <= 1);
-                      return (
-                        <div className="token-list-item" key={record.id}>
-                          <div>
-                            <strong>{record.label}</strong>
-                            <span>{record.role} · {record.expiresAt ? new Date(record.expiresAt).toLocaleDateString() : 'Tanpa batas'} · {record.active ? 'Aktif' : 'Nonaktif'}</span>
-                          </div>
-                          {protectedSession
-                            ? <span className="token-session-badge">SESI AKTIF</span>
-                            : (
-                              <div className="token-row-actions">
-                                <button type="button" onClick={() => toggleAccessToken(record.id)}>
-                                  {record.active ? 'Nonaktifkan' : 'Aktifkan'}
-                                </button>
-                                <button type="button" onClick={() => removeAccessToken(record.id)}>Hapus</button>
-                              </div>
-                            )}
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  <div className="master-token-rotation">
-                    <h5>Ubah Token Master</h5>
-                    <label className="api-key-label" htmlFor="master-token-replacement">Kode token Master baru</label>
-                    <input
-                      id="master-token-replacement"
-                      className="modal-input"
-                      type="password"
-                      autoComplete="new-password"
-                      value={masterTokenDraft}
-                      onChange={(event) => setMasterTokenDraft(event.target.value)}
-                      placeholder="Masukkan kode pribadi baru"
-                    />
-                    <button type="button" className="settings-data-button token-generate-button" onClick={() => void rotateCurrentMasterToken()}>
-                      Ubah Token Master
-                    </button>
-                    {rotatedMasterToken && (
-                      <div className="token-once-banner" role="status">
-                        <strong>Salin token Master sekarang — kode tidak disimpan dalam bentuk teks biasa</strong>
-                        <code>{rotatedMasterToken}</code>
-                        <button type="button" onClick={() => void copyGeneratedToken(rotatedMasterToken)}>Salin</button>
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="master-token-rotation">
-                    <h5>Master Recovery Key</h5>
-                    <p className="settings-help">
-                      Cadangan darurat bila token Master hilang. Kode hanya ditampilkan sekali;
-                      yang tersimpan hanya hash SHA-256-nya.
-                    </p>
-                    <button
-                      type="button"
-                      className="settings-data-button token-generate-button"
-                      onClick={() => void createRecoveryKey()}
-                    >
-                      Buat / Ganti Recovery Key
-                    </button>
-                    {recoveryKeyPreview && (
-                      <div className="token-once-banner" role="status">
-                        <strong>Simpan Master Recovery Key sekarang — kode tidak dapat ditampilkan lagi</strong>
-                        <code>{recoveryKeyPreview}</code>
-                        <button type="button" onClick={() => void copyGeneratedToken(recoveryKeyPreview)}>Salin</button>
-                      </div>
-                    )}
-                  </div>
-                  {tokenManagerError && <p className="token-manager-error" role="alert">{tokenManagerError}</p>}
-                </section>
-              )}
-            </div>
-
-            <div className="settings-storage-footer">
-              <span>
-                Storage: {storageUsageBytes === null
-                  ? storageEstimateUnavailable ? 'tidak tersedia' : 'menghitung...'
-                  : `${(storageUsageBytes / (1024 * 1024)).toFixed(1)} MB digunakan`}
-              </span>
-              <button
-                type="button"
-                className="settings-clear-audio-button"
-                onClick={() => void handleClearCompletedAudio()}
-                title={t('clearOldAudio')}
-              >
-                <Trash2 size={14} /> {t('clearOldAudio')}
-              </button>
-              {backupReminder
-                ? <span className="backup-reminder-badge">Backup terakhir lebih dari 7 hari yang lalu</span>
-                : lastBackupAt !== null && <span>Backup terakhir: {new Date(lastBackupAt).toLocaleDateString()}</span>}
-            </div>
-
-            <section className="settings-section storage-output-panel">
-              <div className="settings-section-heading">
-                <label className="api-key-label">{t('storagePanel')}</label>
-                <span className="settings-key-status">
-                  <i />
-                  {outputFolderHandle ? 'Folder Aktif' : 'Downloads Default'}
-                </span>
-              </div>
-
-              <div className="storage-progress-wrap">
-                <div className="storage-progress-label">
-                  <span>{t('storageUsed')}</span>
-                  <span className="storage-progress-value">
-                    {storageUsageBytes === null
-                      ? storageEstimateUnavailable ? 'tidak tersedia' : 'menghitung...'
-                      : `${(storageUsageBytes / (1024 * 1024)).toFixed(2)} MB`}
-                  </span>
                 </div>
-                {storageUsageBytes !== null && storageQuotaBytes ? (
-                  <div className="storage-progress-bar">
-                    <div
-                      className="storage-progress-fill"
-                      style={{ width: `${Math.min(100, (storageUsageBytes / storageQuotaBytes) * 100)}%` }}
-                    />
-                  </div>
-                ) : null}
-              </div>
+              )}
 
-              <div className="storage-folder-actions">
-                {isDirectoryPickerSupported() ? (
-                  <button
-                    type="button"
-                    className={`settings-data-button ${outputFolderHandle ? 'is-active' : ''}`}
-                    onClick={() => void handlePickOutputFolder()}
-                  >
-                    <Download size={13} /> {outputFolderHandle ? 'Ubah Folder Output' : t('btnPickFolder')}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="settings-data-button is-disabled"
-                    disabled
-                    title={t('btnPickFolderNotSupported')}
-                  >
-                    <Download size={13} /> {t('btnPickFolderNotSupported')}
-                  </button>
-                )}
-                {outputFolderHandle && (
-                  <span className="storage-folder-name">
-                    {t('folderSelected')} {outputFolderHandle.name} · auto-save senyap
-                  </span>
-                )}
-                {!outputFolderHandle && <span className="storage-folder-name">{t('folderDefault')}</span>}
-              </div>
-
-              <div className="storage-audio-list-wrap">
-                <label className="api-key-label">{t('colTitle')}</label>
-                {getSessionsWithAudio().length === 0 ? (
-                  <p className="storage-empty">{t('storageNoAudio')}</p>
-                ) : (
-                  <div className="storage-audio-list">
-                    {getSessionsWithAudio().map((meeting) => (
-                      <div key={meeting.id} className="storage-audio-row">
-                        <div className="storage-audio-info">
-                          <strong>{meeting.title}</strong>
-                          <span>{((audioBlobSizes[meeting.id] ?? 0) / 1024 / 1024).toFixed(2)} MB</span>
+              <div className="accordion-card">
+                <button type="button" className="accordion-header" onClick={() => setOpenSettingsAccordion(openSettingsAccordion === 'storage' ? null : 'storage')}>
+                  <span className="accordion-title">💾 Penyimpanan Lokal & Format Audio (.m4a)</span>
+                  <ChevronDown size={16} className={`accordion-chevron ${openSettingsAccordion === 'storage' ? 'is-open' : ''}`} />
+                </button>
+                {openSettingsAccordion === 'storage' && (
+                  <div className="accordion-body">
+                    <div className="settings-storage-footer">
+                      <span>
+                        Storage: {storageUsageBytes === null
+                          ? storageEstimateUnavailable ? 'tidak tersedia' : 'menghitung...'
+                          : `${(storageUsageBytes / (1024 * 1024)).toFixed(1)} MB digunakan`}
+                      </span>
+                      {backupReminder
+                        ? <span className="backup-reminder-badge">Backup terakhir lebih dari 7 hari yang lalu</span>
+                        : lastBackupAt !== null && <span>Backup terakhir: {new Date(lastBackupAt).toLocaleDateString()}</span>}
+                    </div>
+                    <section className="settings-section storage-output-panel">
+                      <div className="settings-section-heading">
+                        <label className="api-key-label">{t('storagePanel')}</label>
+                        <span className="settings-key-status">
+                          <i />
+                          {outputFolderHandle ? 'Folder Aktif' : 'Downloads Default'}
+                        </span>
+                      </div>
+                      <div className="storage-progress-wrap">
+                        <div className="storage-progress-label">
+                          <span>{t('storageUsed')}</span>
+                          <span className="storage-progress-value">
+                            {storageUsageBytes === null
+                              ? storageEstimateUnavailable ? 'tidak tersedia' : 'menghitung...'
+                              : `${(storageUsageBytes / (1024 * 1024)).toFixed(2)} MB`}
+                          </span>
                         </div>
-                        <div className="storage-audio-actions">
+                        {storageUsageBytes !== null && storageQuotaBytes ? (
+                          <div className="storage-progress-bar">
+                            <div
+                              className="storage-progress-fill"
+                              style={{ width: `${Math.min(100, (storageUsageBytes / storageQuotaBytes) * 100)}%` }}
+                            />
+                          </div>
+                        ) : null}
+                      </div>
+                      <div className="storage-folder-actions">
+                        {isDirectoryPickerSupported() ? (
                           <button
                             type="button"
-                            className="settings-data-button storage-btn-download"
-                            onClick={() => void handleDownloadAudio(meeting)}
-                            title={t('btnDownloadAudio')}
+                            className={`settings-data-button ${outputFolderHandle ? 'is-active' : ''}`}
+                            onClick={() => void handlePickOutputFolder()}
                           >
-                            <Download size={13} /> {t('btnDownloadAudio')}
+                            <Download size={13} /> {outputFolderHandle ? 'Ubah Folder Output' : t('btnPickFolder')}
                           </button>
+                        ) : (
                           <button
                             type="button"
-                            className="settings-data-button storage-btn-delete"
-                            onClick={() => void handleDeleteAudioSession(meeting)}
-                            title={t('btnDeleteAudio')}
+                            className="settings-data-button is-disabled"
+                            disabled
+                            title={t('btnPickFolderNotSupported')}
                           >
-                            <Trash2 size={13} /> {t('btnDeleteAudio')}
+                            <Download size={13} /> {t('btnPickFolderNotSupported')}
                           </button>
-                        </div>
+                        )}
+                        {outputFolderHandle && (
+                          <span className="storage-folder-name">
+                            {t('folderSelected')} {outputFolderHandle.name} · auto-save senyap
+                          </span>
+                        )}
+                        {!outputFolderHandle && <span className="storage-folder-name">{t('folderDefault')}</span>}
                       </div>
-                    ))}
+                      <div className="storage-audio-list-wrap">
+                        <label className="api-key-label">{t('colTitle')}</label>
+                        {getSessionsWithAudio().length === 0 ? (
+                          <p className="storage-empty">{t('storageNoAudio')}</p>
+                        ) : (
+                          <div className="storage-audio-list">
+                            {getSessionsWithAudio().map((meeting) => (
+                              <div key={meeting.id} className="storage-audio-row">
+                                <div className="storage-audio-info">
+                                  <strong>{meeting.title}</strong>
+                                  <span>{((audioBlobSizes[meeting.id] ?? 0) / 1024 / 1024).toFixed(2)} MB</span>
+                                </div>
+                                <div className="storage-audio-actions">
+                                  <button
+                                    type="button"
+                                    className="settings-data-button storage-btn-download"
+                                    onClick={() => void handleDownloadAudio(meeting)}
+                                    title={t('btnDownloadAudio')}
+                                  >
+                                    <Download size={13} /> {t('btnDownloadAudio')}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="settings-data-button storage-btn-delete"
+                                    onClick={() => void handleDeleteAudioSession(meeting)}
+                                    title={t('btnDeleteAudio')}
+                                  >
+                                    <Trash2 size={13} /> {t('btnDeleteAudio')}
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      <div className="storage-output-history-wrap">
+                        <label className="api-key-label">{t('outputHistoryTitle')}</label>
+                        {outputHistory.length === 0 ? (
+                          <p className="storage-empty">{t('outputHistoryEmpty')}</p>
+                        ) : (
+                          <div className="storage-history-list">
+                            {outputHistory.map((entry) => (
+                              <div key={entry.id} className="storage-history-row">
+                                <span className="storage-history-name">{entry.fileName}</span>
+                                <span className="storage-history-time">{entry.time}</span>
+                                <span className="storage-history-size">{entry.size}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </section>
                   </div>
                 )}
               </div>
 
-              <div className="storage-output-history-wrap">
-                <label className="api-key-label">{t('outputHistoryTitle')}</label>
-                {outputHistory.length === 0 ? (
-                  <p className="storage-empty">{t('outputHistoryEmpty')}</p>
-                ) : (
-                  <div className="storage-history-list">
-                    {outputHistory.map((entry) => (
-                      <div key={entry.id} className="storage-history-row">
-                        <span className="storage-history-name">{entry.fileName}</span>
-                        <span className="storage-history-time">{entry.time}</span>
-                        <span className="storage-history-size">{entry.size}</span>
+              <div className="accordion-card">
+                <button type="button" className="accordion-header" onClick={() => setOpenSettingsAccordion(openSettingsAccordion === 'data' ? null : 'data')}>
+                  <span className="accordion-title">🛡️ Pemeliharaan Data & Reset Cache</span>
+                  <ChevronDown size={16} className={`accordion-chevron ${openSettingsAccordion === 'data' ? 'is-open' : ''}`} />
+                </button>
+                {openSettingsAccordion === 'data' && (
+                  <div className="accordion-body">
+                    <section className="settings-section">
+                      <div className="settings-data-actions">
+                        <button type="button" className="settings-data-button" onClick={() => void backupMeetings()}>
+                          <Archive size={15} /> {t('backup')}
+                        </button>
+                        <button type="button" className="settings-data-button" onClick={() => backupRestoreRef.current?.click()}>
+                          <ArchiveRestore size={15} /> {t('restore')}
+                        </button>
+                        <input
+                          ref={backupRestoreRef}
+                          type="file"
+                          accept="application/json"
+                          className="visually-hidden"
+                          onChange={(event) => {
+                            const file = event.target.files?.[0];
+                            if (file) void restoreFromBackup(file);
+                            event.target.value = '';
+                          }}
+                        />
                       </div>
-                    ))}
+                    </section>
+                    <section className="settings-section">
+                      <button
+                        type="button"
+                        className="settings-clear-audio-button"
+                        onClick={() => void handleClearCompletedAudio()}
+                        title={t('clearOldAudio')}
+                      >
+                        <Trash2 size={14} /> {t('clearOldAudio')}
+                      </button>
+                    </section>
                   </div>
                 )}
               </div>
-            </section>
+            </div>
           </div>
         </div>
       )}

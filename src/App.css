@@ -5282,3 +5282,68 @@
 .ws-col-left .local-save-badge-btn { margin: 0; height: 30px; font-size: 0.72rem; }
 .ws-col-left .recorder-controls { justify-content: flex-start; gap: 6px; margin-top: 6px; }
 .ws-col-left .audio-player-wrap { margin-top: 6px; padding-top: 6px; }
+
+/* ===== Responsif Penuh Android & Mobile (<=900px) ===== */
+@media (max-width: 900px) {
+  .modern-root {
+    height: auto !important;
+    overflow-y: visible !important;
+    overflow-x: hidden !important;
+  }
+  .content-container {
+    height: auto !important;
+    overflow-y: visible !important;
+    overflow-x: hidden !important;
+    padding: 12px !important;
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+  .grid-workspace,
+  .workspace-grid-2col {
+    grid-template-columns: 1fr !important;
+    gap: 12px !important;
+  }
+  .ws-col-left,
+  .ws-col-right,
+  .workspace-column {
+    width: 100% !important;
+  }
+  .capsule-nav {
+    flex-wrap: wrap !important;
+    gap: 8px !important;
+    padding: 10px 12px !important;
+  }
+  .nav-actions {
+    width: 100% !important;
+    display: flex !important;
+    flex-wrap: wrap !important;
+    gap: 6px !important;
+  }
+  .recorder-controls button,
+  .recorder-controls label,
+  .action-pill {
+    min-height: 44px !important;
+  }
+  .transcript-box {
+    max-height: 55vh !important;
+    overflow-y: auto !important;
+  }
+  .settings-modal {
+    width: 96vw !important;
+    max-height: 90vh !important;
+    overflow-y: auto !important;
+  }
+  .accordion-card {
+    width: 100% !important;
+  }
+}
+
+/* ===== Accordion Pengaturan ===== */
+.settings-accordion { display: flex; flex-direction: column; gap: 10px; }
+.accordion-card { border: 1px solid rgba(148,163,184,0.18); border-radius: 12px; background: rgba(15,23,42,0.55); overflow: hidden; }
+.accordion-header { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 14px; background: transparent; border: none; color: #e2e8f0; font-weight: 600; font-size: 0.95rem; cursor: pointer; }
+.accordion-header:hover { background: rgba(148,163,184,0.08); }
+.accordion-title { display: flex; align-items: center; gap: 8px; }
+.accordion-chevron { transition: transform 0.2s ease; }
+.accordion-chevron.is-open { transform: rotate(180deg); }
+.accordion-body { padding: 12px 14px 16px; border-top: 1px solid rgba(148,163,184,0.12); }
