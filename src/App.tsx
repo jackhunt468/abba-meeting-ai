@@ -742,6 +742,18 @@ class GeminiKeyMissingError extends Error {
   }
 }
 
+// Permintaan yang dilewati karena cooldown 429 masih berjalan. Error ini
+// dilempar tanpa menyentuh API sehingga tidak menambah hitungan rate limit.
+class GeminiCooldownError extends Error {
+  readonly remainingMs: number;
+
+  constructor(remainingMs: number) {
+    super(`Gemini dijeda sementara akibat HTTP 429 (sisa ${Math.ceil(remainingMs / 1000)} detik).`);
+    this.name = 'GeminiCooldownError';
+    this.remainingMs = remainingMs;
+  }
+}
+
 type TranscriptStatusHandler = (message: string, progress?: number) => void;
 
 const GEMINI_QUOTA_MESSAGE = 'Kuota Gemini API habis atau permintaan terlalu sering (HTTP 429). Tunggu beberapa saat, lalu coba lagi atau gunakan API Key lain di Pengaturan.';
@@ -766,6 +778,10 @@ const humanizeGeminiErrorBody = (message: string): string => {
 
 const describeGeminiError = (error: unknown): string => {
   const message = error instanceof Error ? error.message : String(error ?? '');
+  if (error instanceof GeminiCooldownError) {
+    return 'Kuota Gemini sedang dibatasi (HTTP 429). Permintaan AI dijeda otomatis sekitar '
+      + Math.ceil(error.remainingMs / 1000) + ' detik; rekaman audio & transkrip live tetap berjalan.';
+  }
   if (error instanceof GeminiHttpError) {
     if (error.status === 429) return GEMINI_QUOTA_MESSAGE;
     if (error.status === 401 || error.status === 403) return GEMINI_KEY_INVALID_MESSAGE;
@@ -810,8 +826,21 @@ const readGeminiErrorBody = async (response: Response): Promise<string> => {
   }
 };
 
+// 429 sengaja tidak di-retry otomatis: langsung memicu cooldown agar tidak
+// menembak API berulang kali dan memunculkan banner merah berturut-turut.
 const isRetryableGeminiStatus = (status: number) =>
-  status === 0 || status === 408 || status === 429 || status >= 500;
+  status === 0 || status === 408 || status >= 500;
+
+// Cooldown global setelah HTTP 429. Semua panggilan Gemini berikutnya
+// (transkrip, kalibrasi, sintesis, live caption) menunggu selama ini.
+const GEMINI_RATE_LIMIT_COOLDOWN_MS = 45_000;
+let geminiCooldownUntil = 0;
+
+const geminiCooldownRemainingMs = () => Math.max(0, geminiCooldownUntil - Date.now());
+
+const startGeminiCooldown = (ms = GEMINI_RATE_LIMIT_COOLDOWN_MS) => {
+  geminiCooldownUntil = Math.max(geminiCooldownUntil, Date.now() + ms);
+};
 
 const extractGeminiText = (result: unknown, modelName: string): string => {
   if (!result || typeof result !== 'object' || !('candidates' in result) || !Array.isArray(result.candidates)) {
@@ -871,6 +900,7 @@ const requestGeminiModel = async (
     const errorBody = await readGeminiErrorBody(response);
     lastError = new GeminiHttpError(response.status, `Gemini ${modelName} HTTP ${response.status}: ${errorBody}`);
     console.error(`[ABBA] Gemini ${modelName} gagal (HTTP ${response.status}):`, errorBody);
+    if (response.status === 429) startGeminiCooldown();
     if (!isRetryableGeminiStatus(response.status)) break;
   }
   throw lastError;
@@ -882,6 +912,12 @@ const callGeminiV1Beta = async (
   options: GeminiCallOptions = {}
 ): Promise<string> => {
   if (!apiKey) throw new GeminiKeyMissingError();
+  // Selama cooldown 429, permintaan otomatis/manual tidak boleh menyentuh API.
+  const cooldownRemaining = geminiCooldownRemainingMs();
+  if (cooldownRemaining > 0) {
+    console.warn(`[ABBA] Panggilan Gemini dilewati: cooldown 429 masih ${Math.ceil(cooldownRemaining / 1000)} detik.`);
+    throw new GeminiCooldownError(cooldownRemaining);
+  }
   const body = {
     contents: [{ role: 'user', parts }],
     ...(options.json ? { generationConfig: { responseMimeType: 'application/json' } } : {})
@@ -904,7 +940,10 @@ const callGeminiV1Beta = async (
       const keyRejected = status === 401 || status === 403
         || /api key not valid|api_key_invalid|permission_denied|unauthenticated|API key expired/i.test(message);
       if (keyRejected) throw error;
-      if (status === 429) throw error;
+      if (status === 429) {
+        startGeminiCooldown();
+        throw error;
+      }
       if (status === 404 || /not found|not supported|does not exist|unknown model/i.test(message)) {
         geminiUnavailableModels.add(modelName);
         console.warn(`[ABBA] Model ${modelName} tidak tersedia; dilewati pada panggilan berikutnya.`);
@@ -2491,6 +2530,8 @@ export default function App() {
   const liveFallbackTimerRef = useRef<number | null>(null);
   const liveFallbackActiveRef = useRef(false);
   const liveFallbackBusyRef = useRef(false);
+  // Ingat error AI terakhir agar banner yang sama tidak muncul berulang kali.
+  const lastAiErrorRef = useRef<{ message: string; at: number }>({ message: '', at: 0 });
   const installPromptRef = useRef<BeforeInstallPromptEventLike | null>(null);
   const syncSnapshotRef = useRef<Map<string, string>>(new Map());
   useEffect(() => {
@@ -3471,7 +3512,23 @@ export default function App() {
       setShowSettingsModal(true);
       return;
     }
-    pushToast(describeGeminiError(error), 'error');
+    // Cooldown 429 bukan kegagalan baru: tampilkan sekali sebagai peringatan,
+    // lalu diamkan seluruh banner lain selama jendela cooldown.
+    if (error instanceof GeminiCooldownError) {
+      const now = Date.now();
+      if (lastAiErrorRef.current.message === 'cooldown') return;
+      lastAiErrorRef.current = { message: 'cooldown', at: now };
+      pushToast(describeGeminiError(error), 'warning');
+      return;
+    }
+    const message = describeGeminiError(error);
+    const now = Date.now();
+    // Banner identik dalam 60 detik terakhir ditekan agar tidak menumpuk.
+    if (lastAiErrorRef.current.message === message && now - lastAiErrorRef.current.at < 60_000) {
+      return;
+    }
+    lastAiErrorRef.current = { message, at: now };
+    pushToast(message, 'error');
   }, [pushToast]);
 
   const persistTranscript = (nextSegments: TranscriptSegment[], meetingId: string | null = selectedMeetingId) => {
@@ -3790,6 +3847,14 @@ export default function App() {
 
     // Auto-transkrip setelah rekaman berhenti bila kunci Gemini tersedia.
     const apiKey = getGeminiKey();
+    // Cooldown 429: lewati transkripsi otomatis (tanpa memanggil API) agar
+    // banner error tidak berulang. Rekaman .m4a & transkrip live tetap utuh.
+    const autoCooldownRemaining = apiKey ? geminiCooldownRemainingMs() : 0;
+    if (autoCooldownRemaining > 0) {
+      setTranscriptStatus('Kuota Gemini sedang dibatasi. Transkripsi otomatis dijeda '
+        + Math.ceil(autoCooldownRemaining / 1000) + ' detik — rekaman & transkrip live tetap tersimpan. Klik "Sync Audio Akurat" setelah cooldown.');
+      return;
+    }
     if (!apiKey) {
       const liveText = (liveFinalRef.current ?? '').trim();
       if (liveSegmentsRef.current.length || liveText) {
@@ -4147,6 +4212,14 @@ export default function App() {
     liveFallbackActiveRef.current = true;
     setLiveSpeechNotice('Live Caption memakai Gemini (potongan 10 detik).');
     while (liveFallbackActiveRef.current && recordingMeetingIdRef.current === meetingId) {
+      // Saat cooldown 429, tunggu tanpa memanggil API; transkrip live AI pulih sendiri.
+      const cooldownRemaining = geminiCooldownRemainingMs();
+      if (cooldownRemaining > 0) {
+        setLiveSpeechNotice('Kuota Gemini sementara tercapai. Transkrip live AI dilanjutkan dalam '
+          + Math.ceil(cooldownRemaining / 1000) + ' detik — rekaman tetap berjalan.');
+        await wait(Math.min(cooldownRemaining, 5000));
+        continue;
+      }
       const startedAt = recordingElapsedSeconds();
       const chunk = await captureLiveChunk(stream, LIVE_FALLBACK_CHUNK_MS);
       if (!liveFallbackActiveRef.current) break;
@@ -4173,7 +4246,9 @@ export default function App() {
         );
       } catch (error) {
         console.warn('[ABBA] Potongan transkrip live Gemini gagal:', error);
-        if (error instanceof GeminiHttpError && (error.status === 401 || error.status === 403 || error.status === 429)) {
+        // 429 tidak menghentikan transkrip live: error cooldown ditangani di
+        // awal loop sehingga potongan berikutnya menunggu, bukan menembak API.
+        if (error instanceof GeminiHttpError && (error.status === 401 || error.status === 403)) {
           liveFallbackActiveRef.current = false;
           break;
         }
