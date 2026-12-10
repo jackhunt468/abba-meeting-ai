@@ -14,7 +14,7 @@ import {
   getSyncQueueLength,
   SYNC_QUEUE_EVENT
 } from './lib/offlineSync';
-import { supabase, isSupabaseConfigured } from './lib/supabase';
+import { supabase, isSupabaseConfigured, getSupabaseClient } from './lib/supabase';
 import { Mp3Encoder } from '@breezystack/lamejs';
 
 interface ActionItem {
@@ -2731,6 +2731,46 @@ export default function App() {
         }
       }
       const byId = new Map(stored.map((meeting) => [meeting.id, meeting]));
+      // Cloud sync: tarik riwayat rapat terbaru dari Supabase (lintas perangkat).
+      if (isSupabaseConfigured) {
+        try {
+          const client = getSupabaseClient(space);
+          if (client) {
+            const { data, error } = await client.from('meetings').select('*').eq('namespace', space).order('meeting_date', { ascending: false });
+            if (!error && Array.isArray(data)) {
+              for (const row of data as any[]) {
+                const meeting = normalizeStoredMeeting({
+                  id: row.id,
+                  title: row.title,
+                  description: row.description,
+                  meeting_date: row.meeting_date,
+                  createdAt: row.created_at,
+                  updatedAt: row.updated_at,
+                  status: row.status,
+                  transcript: row.transcript ?? undefined,
+                  executive_summary: row.executive_summary ?? undefined,
+                  key_points: row.key_points ?? [],
+                  action_items: row.action_items ?? [],
+                  speakers: row.speakers ?? [],
+                  viewer_code: row.viewer_code,
+                  audio_file_name: row.audio_file_name,
+                  audio_mime_type: row.audio_mime_type
+                });
+                if (meeting && !byId.has(meeting.id)) byId.set(meeting.id, meeting);
+                else if (meeting && byId.has(meeting.id)) {
+                  // Merge: cloud yang lebih baru menang
+                  const local = byId.get(meeting.id)!;
+                  const localTs = meetingTimestamp(local);
+                  const cloudTs = meetingTimestamp(meeting);
+                  if (cloudTs >= localTs) byId.set(meeting.id, meeting);
+                }
+              }
+            }
+          }
+        } catch (cloudError) {
+          console.warn('Sinkronisasi cloud gagal:', cloudError);
+        }
+      }
       const snapshot = localStorage.getItem(snapshotKey) ?? localStorage.getItem(MEETINGS_STORAGE_V1);
       if (snapshot) {
         try {
@@ -3461,8 +3501,8 @@ export default function App() {
   ): Promise<string | null> => {
     const targetHandle = handle ?? activeDirHandleRef.current ?? outputFolderRef.current;
     if (!targetHandle || !isDirectoryPickerSupported()) {
-      const message = 'Folder simpan lokal belum aktif. Klik badge "Simpan Lokal" untuk menyegarkan izin folder.';
-      pushToast('⚠️ ' + message, 'warning');
+      // Tidak ada folder aktif / tidak didukung (mis. Android): biarkan pemanggil
+      // memicu fallback unduhan langsung tanpa toast peringatan ganda.
       return null;
     }
     try {
@@ -3546,7 +3586,12 @@ export default function App() {
       saved_at: new Date().toISOString()
     };
     // Tulis ke folder lokal SEGERA, sebelum proses async lain yang berisiko error.
-    await saveRecordingSilently(activeDirHandleRef.current, blob, fileName, meetingSnapshot);
+    const savedFolderName = await saveRecordingSilently(activeDirHandleRef.current, blob, fileName, meetingSnapshot);
+    // JAMINAN ANTI-GAGAL: jika folder lokal tidak aktif / penulisan gagal /
+    // berjalan di Android tanpa directory picker, picu unduhan langsung.
+    if (!savedFolderName) {
+      triggerBrowserDownload(blob, fileName);
+    }
     // Rotasi per jam: bagian antara (Part 1..N-1) hanya disimpan ke disk, tanpa
     // transkripsi/arsip browser, agar memori tetap rendah.
     if (!isFinal) {
@@ -4727,6 +4772,60 @@ export default function App() {
     }
   };
 
+  const handleSyncCloud = async () => {
+    if (!auth) { pushToast('Login terlebih dahulu.', 'warning'); return; }
+    if (!isSupabaseConfigured) { pushToast('Supabase belum dikonfigurasi.', 'warning'); return; }
+    try {
+      const space = getSessionNamespace(auth);
+      const client = getSupabaseClient(space);
+      if (!client) { pushToast('Klien Supabase tidak tersedia.', 'warning'); return; }
+      const { data, error } = await client.from('meetings').select('*').eq('namespace', space);
+      if (error) throw error;
+      if (!Array.isArray(data)) { pushToast('Tidak ada data cloud.', 'info'); return; }
+      setMeetings((prev) => {
+        const byId = new Map(prev.map((m) => [m.id, m]));
+        for (const row of data as any[]) {
+          const meeting = normalizeStoredMeeting({
+            id: row.id, title: row.title, description: row.description,
+            meeting_date: row.meeting_date, createdAt: row.created_at, updatedAt: row.updated_at,
+            status: row.status, transcript: row.transcript ?? undefined,
+            executive_summary: row.executive_summary ?? undefined,
+            key_points: row.key_points ?? [], action_items: row.action_items ?? [],
+            speakers: row.speakers ?? [], viewer_code: row.viewer_code,
+            audio_file_name: row.audio_file_name, audio_mime_type: row.audio_mime_type
+          });
+          if (!meeting) continue;
+          const local = byId.get(meeting.id);
+          if (!local || meetingTimestamp(meeting) >= meetingTimestamp(local)) byId.set(meeting.id, meeting);
+        }
+        return [...byId.values()].sort((a, b) => meetingTimestamp(b) - meetingTimestamp(a));
+      });
+      void flushSyncQueue().then(() => setSyncQueueCount(getSyncQueueLength()));
+      pushToast('☁️ Tersinkron — riwayat cloud dimuat.', 'success');
+    } catch (error) {
+      console.error('Sinkronisasi cloud gagal:', error);
+      pushToast('Gagal sinkronisasi cloud.', 'error');
+    }
+  };
+
+  const triggerBrowserDownload = (blob: Blob, fileName: string) => {
+    try {
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = fileName;
+      anchor.rel = 'noopener';
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      pushToast('Unduhan ' + fileName + ' dimulai ke folder Downloads.', 'success');
+    } catch (error) {
+      console.error('Fallback download gagal:', error);
+      pushToast('Gagal mengunduh rekaman. Silakan ekspor manual.', 'error');
+    }
+  };
+
   const handlePickOutputFolder = async () => {
     if (!isDirectoryPickerSupported()) {
       setAutoLocalSaveEnabled(true);
@@ -5222,6 +5321,15 @@ export default function App() {
               SYNC {syncQueueCount}
             </span>
           )}
+          <button
+            type="button"
+            className="action-pill pill-secondary"
+            onClick={() => void handleSyncCloud()}
+            title="Sinkronkan Cloud"
+          >
+            🔄 Sinkronkan Cloud
+          </button>
+          <span className="sync-status-badge" title="Status sinkronisasi cloud">☁️ Tersinkron</span>
           {installAvailable && (
             <button
               type="button"
