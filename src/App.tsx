@@ -532,13 +532,17 @@ const MP3_SAMPLE_RATE = 22050;
 const MP3_BITRATE_KBPS = 32;
 const MP3_BLOCK_SIZE = 1152;
 const SPECTRUM_BAR_COUNT = 20;
-const GUIDE_STEPS = [
-  { n: 1, title: 'Badge Simpan Lokal', text: 'Pilih folder tujuan agar rekaman .m4a & catatan otomatis tersimpan ke komputer. Tanpa folder aktif, file akan diunduh ke Downloads.' },
-  { n: 2, title: 'Panel Voice Stream', text: 'Rekam suara mikrofon + audio speaker rapat secara bersamaan dengan jernih. Tekan tombol rekam untuk memulai.' },
-  { n: 3, title: 'Indikator Auto-Split 15 Menit', text: 'Rekaman dipecah & disimpan otomatis tiap 15 menit agar RAM ringan dan anti-crash. File tersimpan sebagai Part1, Part2, dst.' },
-  { n: 4, title: 'Bar Impor Materi', text: 'Unggah file rekaman MP3/M4A atau dokumen PDF/DOCX untuk dirangkum AI. Seret file ke area dropzone.' },
-  { n: 5, title: 'Panel Neural Transcript', text: 'Transkrip percakapan real-time; gunakan Sync Akurat untuk hasil presisi tinggi. Edit teks bila perlu.' },
-  { n: 6, title: 'Panel Intelligence Brief & Mode Viewer', text: 'Hasilkan ringkasan eksekutif, tindak lanjut, dan bagikan kode akses baca ke peserta. Mode viewer hanya baca.' }
+type GuideStep = { title: string; text: string; target: string };
+const HOME_GUIDE_STEPS: GuideStep[] = [
+  { title: '1. Mulai Rapat Baru', target: 'home-new', text: "Klik tombol biru '+ Inisiasi Sesi' di kanan atas untuk membuat ruang rekam baru dan mulai mencatat rapat." },
+  { title: '2. Buka Riwayat di Perangkat Lain', target: 'home-sync', text: "Semua catatan rapat Anda otomatis tersimpan ke akun. Klik 'Sinkronkan Cloud' untuk memuat riwayat rapat dari komputer atau HP lain." }
+];
+const MEETING_GUIDE_STEPS: GuideStep[] = [
+  { title: '1. Pilih Folder Penyimpanan', target: 'meeting-save', text: 'Klik tombol hijau ini satu kali untuk memilih folder di komputer Anda agar file rekaman suara otomatis tersimpan aman.' },
+  { title: '2. Mulai Merekam Suara', target: 'meeting-record', text: "Klik 'Tangkap Suara' untuk mulai merekam. Centang 'Rekam Suara Sistem' jika ingin suara peserta Zoom/Google Meet ikut terekam jelas." },
+  { title: '3. Teks Otomatis & Penyempurnaan', target: 'meeting-transcript', text: "Ucapan langsung berubah menjadi teks di sini. Jika ada kata yang kurang tepat, klik 'Sync Akurat' untuk merapikannya memakai AI." },
+  { title: '4. Buat Ringkasan Rapat Otomatis', target: 'meeting-summary', text: "Setelah selesai bicara, klik 'Sintesis Intel' untuk mengubah seluruh transkrip menjadi Ringkasan Eksekutif dan Daftar Tugas." },
+  { title: '5. Bagikan Catatan ke Peserta', target: 'meeting-viewer', text: 'Salin kode Mode Viewer agar rekan kerja bisa membaca hasil ringkasan rapat tanpa bisa mengubah isinya.' }
 ];
 const AUDIO_ARCHIVE_DB_NAME = 'abba_audio_store';
 const AUDIO_ARCHIVE_STORE = 'recordings';
@@ -555,6 +559,7 @@ const LIVE_INTERIM_MAX_CHARS = 180;
 // Auto-chunking: kalimat interim sepanjang ini langsung dikunci jadi segmen.
 const LIVE_INTERIM_MAX_WORDS = 18;
 const LIVE_SILENCE_COMMIT_MS = 1500;
+const LIVE_CONTINUOUS_COMMIT_MS = 12000;
 // Tulis riwayat teks (localStorage + IndexedDB) setelah jeda singkat ini.
 const PERSIST_DEBOUNCE_MS = 1500;
 // Batas arsip audio di IndexedDB: hanya sesi terbaru agar kuota browser aman.
@@ -2423,7 +2428,9 @@ export default function App() {
   const recordingMeetingIdRef = useRef<string | null>(null);
   const recordingStartedAtRef = useRef(0);
   const liveUtteranceStartRef = useRef<number | null>(null);
-  const liveInterimBufferRef = useRef('');
+  const liveInterimRef = useRef('');
+  const liveContinuousTimerRef = useRef<number | null>(null);
+  const lastFlushedTextRef = useRef('');
   const liveChunkPrefixRef = useRef('');
   const liveSilenceTimerRef = useRef<number | null>(null);
   const persistMeetingsRef = useRef<() => void>(() => undefined);
@@ -3729,7 +3736,11 @@ export default function App() {
       window.clearTimeout(liveSilenceTimerRef.current);
       liveSilenceTimerRef.current = null;
     }
-    liveInterimBufferRef.current = '';
+    if (liveContinuousTimerRef.current !== null) {
+      window.clearInterval(liveContinuousTimerRef.current);
+      liveContinuousTimerRef.current = null;
+    }
+    liveInterimRef.current = '';
     liveChunkPrefixRef.current = '';
     setIsLiveListening(false);
     setLiveInterim('');
@@ -3770,6 +3781,35 @@ export default function App() {
     return true;
   };
 
+  // Zero-gap: pindahkan sisa teks interim menjadi segmen permanen SEBELUM
+  // recognition berhenti/restart, agar tidak ada kata yang hilang.
+  const flushInterimToHistory = (): boolean => {
+    if (liveSilenceTimerRef.current !== null) {
+      window.clearTimeout(liveSilenceTimerRef.current);
+      liveSilenceTimerRef.current = null;
+    }
+    const tail = liveInterimRef.current.trim();
+    if (!tail) {
+      liveInterimRef.current = '';
+      return false;
+    }
+    const normalized = tail.toLowerCase();
+    liveInterimRef.current = '';
+    setLiveInterim('');
+    if (normalized === lastFlushedTextRef.current.trim().toLowerCase()) {
+      liveUtteranceStartRef.current = null;
+      return false;
+    }
+    const committed = commitLiveSegment(
+      tail,
+      liveUtteranceStartRef.current ?? recordingElapsedSeconds(),
+      true
+    );
+    liveUtteranceStartRef.current = null;
+    if (committed) lastFlushedTextRef.current = tail;
+    return committed;
+  };
+
   const startLiveRecognition = () => {
     if (!liveCaptionEnabledRef.current) return;
     // Web Speech API meminta izin mikrofonnya sendiri. Jalankan hanya setelah
@@ -3788,7 +3828,7 @@ export default function App() {
     }
     liveFinalRef.current = '';
     liveUtteranceStartRef.current = null;
-    liveInterimBufferRef.current = '';
+    liveInterimRef.current = '';
     liveChunkPrefixRef.current = '';
     if (liveSilenceTimerRef.current !== null) {
       window.clearTimeout(liveSilenceTimerRef.current);
@@ -3833,14 +3873,14 @@ export default function App() {
           liveUtteranceStartRef.current = recordingElapsedSeconds();
         }
         const pending = stripCommittedChunk(interim);
-        liveInterimBufferRef.current = pending;
+        liveInterimRef.current = pending;
         setLiveInterim(pending);
         clearSilenceTimer();
         if (countWords(pending) >= LIVE_INTERIM_MAX_WORDS) {
           // Auto-chunking: kalimat panjang dikunci segera agar buffer tetap ringan.
           const committed = commitLiveSegment(pending, liveUtteranceStartRef.current, true);
           if (committed) {
-            liveInterimBufferRef.current = '';
+            liveInterimRef.current = '';
             liveUtteranceStartRef.current = null;
             setLiveInterim('');
           }
@@ -3848,10 +3888,10 @@ export default function App() {
           // Jeda bicara 1.5 detik menutup kalimat menjadi satu segmen permanen.
           liveSilenceTimerRef.current = window.setTimeout(() => {
             liveSilenceTimerRef.current = null;
-            const tail = liveInterimBufferRef.current.trim();
+            const tail = liveInterimRef.current.trim();
             if (!tail) return;
             commitLiveSegment(tail, liveUtteranceStartRef.current ?? recordingElapsedSeconds(), true);
-            liveInterimBufferRef.current = '';
+            liveInterimRef.current = '';
             liveUtteranceStartRef.current = null;
             setLiveInterim('');
           }, LIVE_SILENCE_COMMIT_MS);
@@ -3862,7 +3902,7 @@ export default function App() {
         const startedAt = liveUtteranceStartRef.current ?? recordingElapsedSeconds();
         const clean = stripCommittedChunk(finalText);
         liveChunkPrefixRef.current = '';
-        liveInterimBufferRef.current = '';
+        liveInterimRef.current = '';
         liveUtteranceStartRef.current = null;
         if (clean) {
           liveFinalRef.current = `${liveFinalRef.current} ${clean}`.trim();
@@ -3886,18 +3926,37 @@ export default function App() {
     };
     recognition.onend = () => {
       if (recognitionRef.current !== recognition) return;
-      // Satu sesi per rekaman — tanpa auto-restart loop.
       recognitionRef.current = null;
       clearSilenceTimer();
-      liveInterimBufferRef.current = '';
+      // Zero-gap: simpan sisa kata sebelum sesi berakhir.
+      flushInterimToHistory();
       liveChunkPrefixRef.current = '';
+      if (liveContinuousTimerRef.current !== null) {
+        window.clearInterval(liveContinuousTimerRef.current);
+        liveContinuousTimerRef.current = null;
+      }
       setIsLiveListening(false);
-      setLiveInterim('');
+      // Browser memutus sesi secara berkala; restart cepat agar caption tidak bolong.
+      if (mediaRecorderRef.current?.state === 'recording' && liveCaptionEnabledRef.current && micPermissionRef.current === 'granted') {
+        window.setTimeout(() => {
+          if (mediaRecorderRef.current?.state === 'recording' && liveCaptionEnabledRef.current && !recognitionRef.current) {
+            startLiveRecognition();
+          }
+        }, 50);
+      }
     };
     recognitionRef.current = recognition;
     try {
       recognition.start();
       setIsLiveListening(true);
+      if (liveContinuousTimerRef.current !== null) {
+        window.clearInterval(liveContinuousTimerRef.current);
+      }
+      // Bicara terus-menerus > 12 detik: commit berkala agar buffer browser
+      // tidak memotong kalimat panjang.
+      liveContinuousTimerRef.current = window.setInterval(() => {
+        if (liveInterimRef.current.trim()) flushInterimToHistory();
+      }, LIVE_CONTINUOUS_COMMIT_MS);
     } catch (error) {
       console.warn('Transkrip live tidak dapat dimulai:', error);
       recognitionRef.current = null;
@@ -4001,6 +4060,8 @@ export default function App() {
 
   const stopRecording = () => {
     stopLiveFallback();
+    // Zero-gap: commit sisa ucapan sebelum mikrofon dimatikan.
+    flushInterimToHistory();
     stopLiveRecognition();
     if (partRotationTimerRef.current !== null) {
       window.clearTimeout(partRotationTimerRef.current);
@@ -4087,6 +4148,8 @@ export default function App() {
       liveSegmentsRef.current = [];
       liveFinalRef.current = '';
       liveUtteranceStartRef.current = null;
+      lastFlushedTextRef.current = '';
+      liveInterimRef.current = '';
       recordingMeetingIdRef.current = meetingId;
       recordingStartedAtRef.current = Date.now();
       recordingFileStampRef.current = meetingFileStamp();
@@ -4160,6 +4223,8 @@ export default function App() {
       };
       const rotatePart = () => {
         if (recordingMeetingIdRef.current !== meetingId) return;
+        // Zero-gap: jangan biarkan kata terakhir hilang saat rotasi part.
+        flushInterimToHistory();
         const oldRecorder = mediaRecorderRef.current;
         const oldChunks = audioChunksRef.current;
         const oldPart = recordingPartRef.current;
@@ -5158,7 +5223,6 @@ export default function App() {
 
               <div className="workspace-column ws-col-right">
                 <div className="notula-box ws-intel-panel">
-                  {guideMode && <button type="button" className="guide-badge guide-badge-corner" onClick={() => setGuideStep(6)}>[6]</button>}
                   <div className="notula-header">
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                       <FileText size={16} color="#38bdf8" />
@@ -5348,6 +5412,11 @@ export default function App() {
     );
   }
 
+  const guideSteps = selectedMeeting ? MEETING_GUIDE_STEPS : HOME_GUIDE_STEPS;
+  const activeGuideStep = guideMode && guideStep !== null ? guideSteps[guideStep - 1] : undefined;
+  const guideTargetClass = (target: string) =>
+    activeGuideStep?.target === target ? ' guide-highlight' : '';
+
   return (
     <div className="modern-root">
       <div className="glow-mesh" aria-hidden="true" />
@@ -5371,7 +5440,7 @@ export default function App() {
           )}
           <button
             type="button"
-            className="action-pill pill-secondary"
+            className={'action-pill pill-secondary' + guideTargetClass('home-sync')}
             onClick={() => void handleSyncCloud()}
             title="Sinkronkan Cloud"
           >
@@ -5400,7 +5469,8 @@ export default function App() {
           <button
             type="button"
             className="action-pill pill-secondary"
-            onClick={() => { setGuideMode((v) => !v); setGuideStep(null); }}
+            onClick={() => { setGuideMode(true); setGuideStep(1); }}
+            title="Panduan interaktif penggunaan aplikasi"
           >
             ? Panduan
           </button>
@@ -5422,17 +5492,36 @@ export default function App() {
 
       {guideMode && (
         <div className="guide-banner">
-          <span>💡 Mode Panduan Aktif: Klik nomor [1]-[6] pada panel untuk melihat fungsi & tips</span>
+          <span>💡 Mode Panduan Aktif: Ikuti kartu panduan dan area yang disorot cyan untuk melihat fungsi & tips</span>
           <button type="button" className="guide-banner-close" onClick={() => { setGuideMode(false); setGuideStep(null); }}>Selesai</button>
         </div>
       )}
 
-      {guideMode && guideStep !== null && (
-        <div className="guide-tooltip">
-          <h4>{GUIDE_STEPS[guideStep - 1].title}</h4>
-          <p>{GUIDE_STEPS[guideStep - 1].text}</p>
-          <button type="button" className="guide-next" onClick={() => setGuideStep(guideStep >= 6 ? 1 : guideStep + 1)}>
-            Lanjut ke Nomor Berikutnya →
+      {guideMode && activeGuideStep && (
+        <div className="guide-tooltip" role="dialog" aria-label={activeGuideStep.title}>
+          <h4>{activeGuideStep.title}</h4>
+          <p>{activeGuideStep.text}</p>
+          <div className="guide-tooltip-nav">
+            <button
+              type="button"
+              className="guide-prev"
+              disabled={guideStep === 1}
+              onClick={() => setGuideStep(Math.max(1, (guideStep ?? 1) - 1))}
+            >
+              ← Sebelumnya
+            </button>
+            <span className="guide-counter">Langkah {guideStep} dari {guideSteps.length}</span>
+            <button
+              type="button"
+              className="guide-next"
+              disabled={guideStep === guideSteps.length}
+              onClick={() => setGuideStep(Math.min(guideSteps.length, (guideStep ?? 1) + 1))}
+            >
+              Lanjut →
+            </button>
+          </div>
+          <button type="button" className="guide-done" onClick={() => { setGuideMode(false); setGuideStep(null); }}>
+            Selesai
           </button>
         </div>
       )}
@@ -5465,7 +5554,6 @@ export default function App() {
             <div className="grid-workspace workspace-grid-2col">
               <div className="workspace-column ws-col-left">
                 <div className="recorder-box">
-                  {guideMode && <button type="button" className="guide-badge guide-badge-corner" onClick={() => setGuideStep(2)}>[2]</button>}
                   <div className="recorder-header panel-head">
                     <span className="panel-head-icon" aria-hidden="true"><Mic size={15} /></span>
                     <div className="panel-head-text">
@@ -5474,7 +5562,7 @@ export default function App() {
                     </div>
                     <button
                       type="button"
-                      className={'local-save-badge-btn ' + (localSaveReady ? 'is-ready' : 'is-pending')}
+                      className={'local-save-badge-btn ' + (localSaveReady ? 'is-ready' : 'is-pending') + guideTargetClass('meeting-save')}
                       onClick={() => void handlePickOutputFolder()}
                       disabled={isRecording}
                       title={localSaveReady
@@ -5488,7 +5576,6 @@ export default function App() {
                         ? '✅ ' + t('localSaveBadgeReady') + ': ' + (outputFolderHandle ? outputFolderHandle.name : t('localSaveAutoName'))
                         : '⚠️ ' + t('localSaveBadgePending')}
                     </button>
-                    {guideMode && <button type="button" className="guide-badge" onClick={() => setGuideStep(1)}>[1]</button>}
                     <div className="timer-row">
                       <div className={`timer-display ${isRecording ? 'pulse-timer' : ''}`}>
                         {formatAudioTimestamp(recordingSeconds)}
@@ -5496,7 +5583,6 @@ export default function App() {
                       {isRecording && (
                         <>
                           <span className="recording-part-badge">Part {recordingPart} • Auto-save tiap 15 mnt</span>
-                          {guideMode && <button type="button" className="guide-badge" onClick={() => setGuideStep(3)}>[3]</button>}
                         </>
                       )}
                       <div
@@ -5519,7 +5605,7 @@ export default function App() {
                     ) : (
                       <button
                         type="button"
-                        className="btn-rec-start"
+                        className={'btn-rec-start' + guideTargetClass('meeting-record')}
                         onClick={() => void startRecording()}
                         disabled={!localSaveReady}
                         title={!localSaveReady ? 'Aktifkan penyimpanan lokal terlebih dahulu' : undefined}
@@ -5606,7 +5692,6 @@ export default function App() {
                   </div>
                   <div className={`upload-material-content ${isUploadOpen ? 'is-open' : ''}`}>
                     <div className="upload-material-content-inner">
-                      {guideMode && <button type="button" className="guide-badge guide-badge-corner" onClick={() => setGuideStep(4)}>[4]</button>}
                       <div
                         className={`capture-dropzone ${isDragging ? 'capture-dropzone-active' : ''}`}
                         role="button"
@@ -5736,8 +5821,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="transcript-box ws-transcript-fill">
-                  {guideMode && <button type="button" className="guide-badge guide-badge-corner" onClick={() => setGuideStep(5)}>[5]</button>}
+                <div className={'transcript-box ws-transcript-fill' + guideTargetClass('meeting-transcript')}>
                   <div className="transcript-header">
                     <div className="transcript-heading">
                       <span className="transcript-label"><FileText size={15} /> {t('transcript')}</span>
@@ -5762,6 +5846,15 @@ export default function App() {
                           {t('editMode')}
                         </button>
                       </div>
+                      <button
+                        type="button"
+                        className="btn-complete-audio"
+                        disabled={isSyncingAudio || (!audioUrl && activeAudioBlobRef.current?.meetingId !== selectedMeeting.id)}
+                        onClick={() => void syncAudioTranscript()}
+                        title="Isi penuh transkrip dari rekaman audio sesi ini memakai Gemini 2.5 Flash"
+                      >
+                        🪄 {isSyncingAudio ? `Melengkapi • ${syncProgress}%` : 'Lengkapi dari Audio'}
+                      </button>
                       <button
                         type="button"
                         className="btn-correct-transcript"
@@ -5923,7 +6016,7 @@ export default function App() {
                       </select>
                       <button
                         type="button"
-                        className="btn-sparkle"
+                        className={'btn-sparkle' + guideTargetClass('meeting-summary')}
                         disabled={isGeneratingNotes || segments.length === 0}
                         onClick={() => void generateNotes()}
                         title={segments.length === 0 ? 'Perlu minimal 1 segmen transkrip' : undefined}
@@ -6004,7 +6097,7 @@ export default function App() {
                   )}
                 </div>
 
-                <section className="ws-viewer-card" aria-label={t('viewerCardTitle')}>
+                <section className={'ws-viewer-card' + guideTargetClass('meeting-viewer')} aria-label={t('viewerCardTitle')}>
                   <span className="ws-viewer-card-label">{t('viewerCardTitle')}</span>
                   {selectedMeeting.viewer_code ? (
                     <>
@@ -6090,7 +6183,7 @@ export default function App() {
                     onChange={(event) => setSearchQuery(event.target.value)}
                   />
                 </div>
-                <button type="button" onClick={openCreateMeetingModal} className="btn-add-session">
+                <button type="button" onClick={openCreateMeetingModal} className={'btn-add-session' + guideTargetClass('home-new')}>
                   <span>{t('newMeeting')}</span>
                 </button>
               </div>
