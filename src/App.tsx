@@ -536,15 +536,20 @@ const MP3_BLOCK_SIZE = 1152;
 const SPECTRUM_BAR_COUNT = 20;
 type GuideStep = { title: string; text: string; target: string };
 const HOME_GUIDE_STEPS: GuideStep[] = [
-  { title: '1. Mulai Rapat Baru', target: 'home-new', text: "Klik tombol biru '+ Inisiasi Sesi' di kanan atas untuk membuat ruang rekam baru dan mulai mencatat rapat." },
-  { title: '2. Buka Riwayat di Perangkat Lain', target: 'home-sync', text: "Semua catatan rapat Anda otomatis tersimpan ke akun. Klik 'Sinkronkan Cloud' untuk memuat riwayat rapat dari komputer atau HP lain." }
+  { title: '1. Inisiasi Sesi Baru', target: 'home-new', text: "Klik tombol biru '+ Inisiasi Sesi' di kanan atas untuk membuat ruang rapat baru, lalu masuk ke Command Center rekaman." },
+  { title: '2. Cari Rapat di Judul & Isi', target: 'home-search', text: "Ketik di kotak 'Cari rapat...'. Pencarian mencakup judul, deskripsi, seluruh isi transkrip, ringkasan eksekutif, poin pembahasan, dan daftar tindak lanjut." },
+  { title: '3. Sinkronkan Cloud & Status Sync', target: 'home-sync', text: "Klik 'Sinkronkan Cloud' untuk memuat riwayat dari perangkat lain. Badge SYNC X bisa diklik untuk melihat penyebab kegagalan dan mencoba ulang; perubahan yang tetap gagal 3 kali otomatis dibuang agar antrean tidak macet." },
+  { title: '4. Pengaturan & Instal Aplikasi', target: 'home-settings', text: "Buka 'Pengaturan' untuk bahasa, Gemini API Key, backup/restore, dan penyimpanan. Tombol 'Instal Aplikasi' memasang ABBA Smart Meeting sebagai PWA di perangkat Anda." }
 ];
 const MEETING_GUIDE_STEPS: GuideStep[] = [
-  { title: '1. Pilih Folder Penyimpanan', target: 'meeting-save', text: 'Klik tombol hijau ini satu kali untuk memilih folder di komputer Anda agar file rekaman suara otomatis tersimpan aman.' },
-  { title: '2. Mulai Merekam Suara', target: 'meeting-record', text: "Klik 'Tangkap Suara' untuk mulai merekam. Centang 'Rekam Suara Sistem' jika ingin suara peserta Zoom/Google Meet ikut terekam jelas." },
-  { title: '3. Teks Otomatis & Penyempurnaan', target: 'meeting-transcript', text: "Ucapan langsung berubah menjadi teks di sini. Jika ada kata yang kurang tepat, klik 'Sync Akurat' untuk merapikannya memakai AI." },
-  { title: '4. Buat Ringkasan Rapat Otomatis', target: 'meeting-summary', text: "Setelah selesai bicara, klik 'Sintesis Intel' untuk mengubah seluruh transkrip menjadi Ringkasan Eksekutif dan Daftar Tugas." },
-  { title: '5. Bagikan Catatan ke Peserta', target: 'meeting-viewer', text: 'Salin kode Mode Viewer agar rekan kerja bisa membaca hasil ringkasan rapat tanpa bisa mengubah isinya.' }
+  { title: '1. Simpan Lokal Folder Tujuan', target: 'meeting-save', text: 'Klik tombol folder hijau satu kali untuk memilih folder di komputer Anda agar file rekaman suara otomatis tersimpan aman tanpa dialog berulang.' },
+  { title: '2. Tangkap Suara & Rekam Suara Sistem', target: 'meeting-record', text: "Klik 'Tangkap Suara' untuk mulai merekam dari mikrofon. Centang '🔊 Rekam Suara Sistem / Speaker Keluar' agar suara peserta Zoom/Google Meet/YouTube ikut terekam dan dicampur dengan mikrofon." },
+  { title: '3. Auto-Split 15 Menit & Wake Lock', target: 'meeting-autosplit', text: 'Timer dan spektrum menunjukkan durasi rekaman. Rekaman otomatis dipecah tiap 15 menit (Part 1, Part 2, …) dan layar dijaga tetap aktif (Wake Lock) agar rekaman panjang tidak terputus.' },
+  { title: '4. ⭐ Tandai Momen Penting', target: 'meeting-moment', text: "Saat merekam, klik '⭐ Tandai Momen' untuk menandai segmen terbaru (isHighlight). Momen bertanda bintang emas didahulukan saat menyusun Intelligence Brief." },
+  { title: '5. Impor Materi & Audio', target: 'meeting-upload', text: 'Seret atau pilih file MP3, M4A, AAC, OGG, WAV, WEBM, OPUS, AMR, 3GP, FLAC, PDF, atau DOCX. Isi dokumen dan audio otomatis diubah menjadi segmen transkrip.' },
+  { title: '6. Neural Transcript & Label Pembicara', target: 'meeting-transcript', text: "Ucapan langsung menjadi teks di sini. Klik label waktu/pembicara pada baris segmen untuk memberi atau mengganti nama pembicara; label ikut tercetak di Ekspor PDF." },
+  { title: '7. Sync Akurat & Lengkapi dari Audio', target: 'meeting-sync', text: "Klik 'Sync Audio Akurat' untuk membuat ulang transkrip dari rekaman suara memakai AI, merapikan kata yang salah, dan melengkapi bagian yang belum terbaca." },
+  { title: '8. Intelligence Brief, Ekspor PDF & Mode Viewer', target: 'meeting-brief', text: "Klik 'Sintesis Intel' untuk Ringkasan Eksekutif, Poin Pembahasan, dan Tindak Lanjut. Gunakan 'Ekspor PDF' untuk mencetak, lalu bagikan kode Mode Viewer agar peserta hanya bisa membaca." }
 ];
 const AUDIO_ARCHIVE_DB_NAME = 'abba_audio_store';
 const AUDIO_ARCHIVE_STORE = 'recordings';
@@ -2325,6 +2330,7 @@ export default function App() {
   const [openSettingsAccordion, setOpenSettingsAccordion] = useState<string | null>(null);
   const [guideMode, setGuideMode] = useState(false);
   const [guideStep, setGuideStep] = useState<number | null>(null);
+  const [guideListOpen, setGuideListOpen] = useState(false);
   const [showShareModal, setShowShareModal] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newDesc, setNewDesc] = useState('');
@@ -5640,14 +5646,14 @@ export default function App() {
           <button
             type="button"
             className="action-pill pill-secondary"
-            onClick={() => { setGuideMode(true); setGuideStep(1); }}
+            onClick={() => { setGuideMode(true); setGuideStep(1); setGuideListOpen(false); }}
             title="Panduan interaktif penggunaan aplikasi"
           >
             ? Panduan
           </button>
           <button
             type="button"
-            className="action-pill pill-secondary"
+            className={'action-pill pill-secondary' + guideTargetClass('home-settings')}
             onClick={() => {
               setShowSettingsModal(true);
               void refreshStorageEstimate();
@@ -5664,7 +5670,7 @@ export default function App() {
       {guideMode && (
         <div className="guide-banner">
           <span>💡 Mode Panduan Aktif: Ikuti kartu panduan dan area yang disorot cyan untuk melihat fungsi & tips</span>
-          <button type="button" className="guide-banner-close" onClick={() => { setGuideMode(false); setGuideStep(null); }}>Selesai</button>
+          <button type="button" className="guide-banner-close" onClick={() => { setGuideMode(false); setGuideStep(null); setGuideListOpen(false); }}>Selesai</button>
         </div>
       )}
 
@@ -5691,7 +5697,30 @@ export default function App() {
               Lanjut →
             </button>
           </div>
-          <button type="button" className="guide-done" onClick={() => { setGuideMode(false); setGuideStep(null); }}>
+          <button
+            type="button"
+            className="guide-list-toggle"
+            aria-expanded={guideListOpen}
+            onClick={() => setGuideListOpen((open) => !open)}
+          >
+            ☰ Daftar Semua Fungsi ({guideSteps.length} langkah)
+          </button>
+          {guideListOpen && (
+            <ol className="guide-step-list">
+              {guideSteps.map((step, index) => (
+                <li key={step.title}>
+                  <button
+                    type="button"
+                    className={'guide-step-link' + (guideStep === index + 1 ? ' is-active' : '')}
+                    onClick={() => { setGuideStep(index + 1); setGuideListOpen(false); }}
+                  >
+                    {step.title}
+                  </button>
+                </li>
+              ))}
+            </ol>
+          )}
+          <button type="button" className="guide-done" onClick={() => { setGuideMode(false); setGuideStep(null); setGuideListOpen(false); }}>
             Selesai
           </button>
         </div>
@@ -5754,7 +5783,7 @@ export default function App() {
                         ? '✅ ' + t('localSaveBadgeReady') + ': ' + (outputFolderHandle ? outputFolderHandle.name : t('localSaveAutoName'))
                         : '⚠️ ' + t('localSaveBadgePending')}
                     </button>
-                    <div className="timer-row">
+                    <div className={'timer-row' + guideTargetClass('meeting-autosplit')}>
                       <div className={`timer-display ${isRecording ? 'pulse-timer' : ''}`}>
                         {formatAudioTimestamp(recordingSeconds)}
                       </div>
@@ -5794,7 +5823,7 @@ export default function App() {
                     )}
                     <button
                       type="button"
-                      className={'mark-moment-button' + (segments.some((segment) => segment.isHighlight) ? ' has-mark' : '')}
+                      className={'mark-moment-button' + (segments.some((segment) => segment.isHighlight) ? ' has-mark' : '') + guideTargetClass('meeting-moment')}
                       onClick={markMoment}
                       disabled={!segments.length}
                       title="Tandai segmen terbaru sebagai momen penting (⭐) agar diprioritaskan di Intelligence Brief"
@@ -5803,7 +5832,7 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      className="sync-audio-button"
+                      className={'sync-audio-button' + guideTargetClass('meeting-sync')}
                       disabled={isSyncingAudio || (!audioUrl && activeAudioBlobRef.current?.meetingId !== selectedMeeting.id)}
                       onClick={() => void syncAudioTranscript()}
                     >
@@ -5829,7 +5858,7 @@ export default function App() {
                       <span>Live Caption</span>
                     </label>
                     <label
-                      className={`live-caption-toggle ${recordSystemAudio ? 'is-on' : ''}`}
+                      className={`live-caption-toggle ${recordSystemAudio ? 'is-on' : ''}` + guideTargetClass('meeting-record')}
                       title="Tangkap suara Zoom/Meet/YouTube dari tab atau layar (getDisplayMedia) lalu campur dengan mikrofon."
                     >
                       <input
@@ -5861,7 +5890,7 @@ export default function App() {
                   {transcriptStatus && <p className="transcript-status-line" role="status">{transcriptStatus}</p>}
                 </div>
 
-                <div className="upload-material-box">
+                <div className={'upload-material-box' + guideTargetClass('meeting-upload')}>
                   <div className="upload-material-header">
                     <Upload size={15} />
                     <div>
@@ -6238,7 +6267,7 @@ export default function App() {
               </div>
 
               <div className="workspace-column">
-                <div className="notula-box">
+                <div className={'notula-box' + guideTargetClass('meeting-brief')}>
                   <div className="notula-header panel-head">
                     <span className="panel-head-icon is-green" aria-hidden="true"><FileText size={16} /></span>
                     <div className="panel-head-text">
@@ -6339,7 +6368,7 @@ export default function App() {
                   )}
                 </div>
 
-                <section className={'ws-viewer-card' + guideTargetClass('meeting-viewer')} aria-label={t('viewerCardTitle')}>
+                <section className={'ws-viewer-card' + guideTargetClass('meeting-brief')} aria-label={t('viewerCardTitle')}>
                   <span className="ws-viewer-card-label">{t('viewerCardTitle')}</span>
                   {selectedMeeting.viewer_code ? (
                     <>
@@ -6416,7 +6445,7 @@ export default function App() {
               </div>
 
               <div className="dash-controls">
-                <div className="search-capsule">
+                <div className={'search-capsule' + guideTargetClass('home-search')}>
                   <Search size={15} color="#64748b" />
                   <input
                     type="text"

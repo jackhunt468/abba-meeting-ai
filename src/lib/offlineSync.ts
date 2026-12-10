@@ -258,16 +258,18 @@ export const flushSyncQueue = async (): Promise<number> => {
           let payload: Record<string, unknown> = pickUpsertPayload(entry.payload);
           let result = await client.from(MEETINGS_TABLE)
             .upsert(payload, { onConflict: 'id' });
-          // Skema cloud bisa berbeda dari schema.sql: buang kolom yang dilaporkan
-          // tidak ada lalu coba sekali lagi, bukan menggantung antrean selamanya.
+          // Skema cloud bisa berbeda dari schema.sql: buang setiap kolom yang
+          // dilaporkan tidak ada (bisa lebih dari satu) lalu kirim ulang, supaya
+          // antrean tidak menggantung dengan status SYNC 1 selamanya.
           let retryMessage = result.error?.message ?? '';
-          const unknownColumn = result.error && isUnknownColumnError(retryMessage)
-            ? extractUnknownColumn(retryMessage)
-            : null;
-          if (unknownColumn && unknownColumn in payload) {
+          let guard = 0;
+          while (result.error && guard < 8 && isUnknownColumnError(retryMessage)) {
+            const unknownColumn = extractUnknownColumn(retryMessage);
+            if (!unknownColumn || !(unknownColumn in payload)) break;
             const { [unknownColumn]: _removed, ...rest } = payload;
             void _removed;
             payload = rest;
+            guard += 1;
             result = await client.from(MEETINGS_TABLE)
               .upsert(payload, { onConflict: 'id' });
             retryMessage = result.error?.message ?? '';
