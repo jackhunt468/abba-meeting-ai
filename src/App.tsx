@@ -2559,7 +2559,7 @@ export default function App() {
   const [segments, setSegments] = useState<TranscriptSegment[]>([]);
   const [transcriptDraft, setTranscriptDraft] = useState('');
   const [transcriptMode, setTranscriptMode] = useState<'review' | 'edit'>('review');
-  const [momentsOpen, setMomentsOpen] = useState(true);
+  const [momentsOpen, setMomentsOpen] = useState(() => (typeof window !== 'undefined' && window.innerWidth <= 640 ? false : true));
   const [flashSegmentId, setFlashSegmentId] = useState<string | null>(null);
   const [pendingJumpSegmentId, setPendingJumpSegmentId] = useState<string | null>(null);
   const [correctionSegmentId, setCorrectionSegmentId] = useState<string | null>(null);
@@ -2764,10 +2764,18 @@ export default function App() {
 
   const pushToast = useCallback((message: string, type: ToastKind = 'info') => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    setToasts((previous) => [...previous, { id, message, type }]);
+    const isMobileViewport = typeof window !== 'undefined' && window.matchMedia('(max-width: 640px)').matches;
+    const durationMs = isMobileViewport
+      ? (type === 'error' || type === 'warning' ? 3000 : 2500)
+      : 4500;
+    setToasts((previous) => {
+      const next = [...previous, { id, message, type }];
+      // Di Android batasi tumpukan agar tidak memenuhi layar; teks penuh tetap di Panel Log / title toast.
+      return isMobileViewport ? next.slice(-2) : next.slice(-4);
+    });
     window.setTimeout(() => {
       setToasts((previous) => previous.filter((toast) => toast.id !== id));
-    }, 4500);
+    }, durationMs);
   }, []);
 
   // Error runtime yang tidak tertangkap (render/handler async) tetap tercatat
@@ -7860,16 +7868,21 @@ export default function App() {
         </div>
       </div>
 
-      {toasts.map((toast) => (
-        <div
-          key={toast.id}
-          className={`toast-notification toast-${toast.type}`}
-          role="alert"
-          aria-live="polite"
-        >
-          {toast.message}
+      {toasts.length > 0 && (
+        <div className="toast-stack" aria-hidden="false">
+          {toasts.map((toast) => (
+            <div
+              key={toast.id}
+              className={`toast-notification toast-${toast.type}`}
+              role="status"
+              aria-live="polite"
+              title={toast.message}
+            >
+              {toast.message}
+            </div>
+          ))}
         </div>
-      ))}
+      )}
 
       {showCreateModal && (
         <div className="modal-backdrop-blur" onClick={() => setShowCreateModal(false)}>
