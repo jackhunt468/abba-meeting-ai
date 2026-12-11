@@ -5718,7 +5718,7 @@ export default function App() {
     const viewerStatusClass = viewerMeeting.status === 'completed' ? 'status-capsule capsule-success' : 'status-capsule capsule-draft';
     const viewerTaskClass = (done: boolean) => done ? 'task-capsule task-done' : 'task-capsule';
     return (
-      <div className="modern-root">
+      <div className="modern-root app-shell">
         <div className="glow-mesh" aria-hidden="true" />
 
         <nav className="capsule-nav no-print">
@@ -5979,7 +5979,7 @@ export default function App() {
     activeGuideStep?.target === target ? ' guide-highlight' : '';
 
   return (
-    <div className="modern-root">
+    <div className="modern-root app-shell">
       <div className="glow-mesh" aria-hidden="true" />
 
       <nav className="capsule-nav no-print">

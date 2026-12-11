@@ -5933,3 +5933,272 @@
     margin-left: 0;
   }
 }
+
+
+/* ============================================================
+   Perbaikan tata letak mobile & Android (360px - 430px)
+   Ruang bawah aman dari bilah navigasi Android + teks tidak
+   bertumpuk di layar sempit. Blok ini diletakkan terakhir
+   agar menang cascade dari aturan viewport-fit desktop.
+   ============================================================ */
+
+/* Kontainer utama selalu memberi ruang bawah di atas bilah navigasi Android */
+.app-shell,
+.content-container {
+  box-sizing: border-box;
+  padding-bottom: calc(96px + env(safe-area-inset-bottom, 24px));
+}
+
+/* Modal/panel bawah tidak tertutup gesture bar Android */
+.modal-backdrop-blur {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  box-sizing: border-box;
+}
+.glass-modal,
+.settings-modal {
+  max-height: calc(100dvh - 24px - env(safe-area-inset-bottom, 0px));
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+}
+
+/* Kartu panduan (?) & Panel Log Error: tidak menumpuk teks di bawahnya */
+.guide-tooltip {
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  max-height: 82dvh;
+}
+.log-panel {
+  width: min(94vw, 780px);
+  max-height: 82dvh;
+  overflow-y: auto;
+  padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+}
+
+@media (max-width: 640px) {
+  /* Kontainer halaman: lebar penuh, tinggi auto, ruang bawah safe-area */
+  .app-shell,
+  .content-container {
+    width: 100% !important;
+    max-width: 100% !important;
+    box-sizing: border-box;
+    padding-left: 12px;
+    padding-right: 12px;
+    padding-bottom: calc(96px + env(safe-area-inset-bottom, 24px));
+  }
+  .modern-root {
+    min-height: 100dvh;
+  }
+
+  /* Ruang Rapat & Command Center: satu kolom penuh, tanpa tinggi tetap yg memotong */
+  .detail-view,
+  .grid-workspace,
+  .workspace-grid-2col {
+    display: flex !important;
+    flex-direction: column !important;
+    grid-template-columns: 1fr !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    gap: 12px !important;
+  }
+  .workspace-column,
+  .ws-col-left,
+  .ws-col-right {
+    width: 100% !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
+    min-height: 0 !important;
+    height: auto !important;
+    overflow: visible !important;
+    flex: none !important;
+  }
+  .capsule-grid {
+    grid-template-columns: minmax(0, 1fr) !important;
+    width: 100% !important;
+  }
+  .transcript-box,
+  .notula-box {
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    flex: none !important;
+    width: 100% !important;
+    box-sizing: border-box;
+  }
+  .transcript-review-list,
+  .transcript-edit-wrap {
+    max-height: 55dvh;
+    overflow-y: auto;
+  }
+
+  /* Baris tombol, header, meta & footer kartu: selalu wrap, tanpa fixed height */
+  .capsule-nav,
+  .nav-actions,
+  .detail-topbar,
+  .action-capsule-group,
+  .hero-capsules,
+  .recorder-header,
+  .recorder-controls,
+  .audio-player-wrap,
+  .transcript-header,
+  .transcript-heading,
+  .transcript-actions,
+  .notula-header,
+  .dash-hero,
+  .dash-controls,
+  .card-bottom,
+  .meeting-card-top,
+  .meeting-card-bottom,
+  .modal-btn-row,
+  .share-btn-row,
+  .capture-queue-actions,
+  .log-panel-header,
+  .log-entry-top,
+  .log-footer,
+  .guide-banner,
+  .guide-tooltip-nav {
+    flex-wrap: wrap !important;
+    gap: 8px;
+    height: auto !important;
+    min-height: 0;
+    min-width: 0;
+  }
+  .nav-actions { width: 100% !important; }
+  .meeting-card-bottom,
+  .card-bottom { justify-content: space-between; }
+
+  /* Anak fleksibel boleh menyusut & teks panjang membungkus di mana pun */
+  .capsule-nav *,
+  .detail-topbar *,
+  .hero-session *,
+  .recorder-box *,
+  .transcript-box *,
+  .notula-box *,
+  .dash-hero *,
+  .meeting-grid-card *,
+  .ws-col-left *,
+  .ws-col-right *,
+  .guide-tooltip *,
+  .log-panel * {
+    min-width: 0;
+  }
+  .hero-text h2,
+  .hero-text p,
+  .dash-title,
+  .dash-subtitle,
+  .card-top h3,
+  .card-top p,
+  .meeting-card-top h3,
+  .meeting-grid-card h3,
+  .card-date,
+  .card-relative,
+  .ws-recent-title,
+  .ws-recent-meta,
+  .guide-tooltip p,
+  .log-action,
+  .log-message,
+  .guide-banner span {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  /* Tombol & badge: tinggi mengikuti isi (multi-baris tidak terpotong) */
+  .action-pill,
+  .nav-tool-button,
+  .back-capsule,
+  .pill-badge,
+  .pill-badge-sm,
+  .status-capsule,
+  .date-capsule,
+  .latest-badge,
+  .sync-status-badge,
+  .sync-queue-badge,
+  .capture-add-button,
+  .capture-process-button,
+  .btn-sparkle,
+  .btn-correct-transcript,
+  .btn-complete-audio,
+  .mark-moment-button,
+  .meeting-open-button,
+  .local-save-badge-btn,
+  .log-btn,
+  .log-chip {
+    height: auto !important;
+    min-height: 36px;
+    white-space: normal !important;
+    text-align: center;
+    overflow-wrap: anywhere;
+  }
+  .meeting-card-top h3 {
+    white-space: normal !important;
+    overflow: visible !important;
+    text-overflow: clip !important;
+  }
+
+  /* Kontrol audio & area bawah: jarak vertikal jelas, tidak saling tumpang tindih */
+  .audio-player-wrap {
+    margin-top: 12px;
+    margin-bottom: 12px;
+    padding-top: 12px;
+  }
+  .custom-audio {
+    width: 100% !important;
+    min-width: 0;
+    height: auto !important;
+  }
+  .recorder-controls { margin-top: 12px; margin-bottom: 12px; }
+  .capsule-grid { margin-bottom: 12px; }
+  .meeting-grid-card { margin-bottom: 4px; }
+  .ws-recent-panel { margin-bottom: 12px; }
+  .transcript-live-dock { margin-bottom: 12px; }
+
+  /* Kartu panduan & Panel Log Error di mobile: sheet bawah yg bisa discroll */
+  .guide-tooltip {
+    left: 12px !important;
+    right: 12px !important;
+    width: auto !important;
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    max-height: 82dvh;
+    overflow-y: auto;
+    padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+    box-sizing: border-box;
+  }
+  .guide-banner {
+    width: calc(100% - 24px) !important;
+    box-sizing: border-box;
+    margin-bottom: 12px;
+  }
+  .log-panel {
+    width: calc(100vw - 24px) !important;
+    max-width: calc(100vw - 24px) !important;
+    max-height: 82dvh;
+    overflow-y: auto;
+    padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+    box-sizing: border-box;
+  }
+  .log-footer .log-btn,
+  .modal-btn-row .btn-modal-cancel,
+  .modal-btn-row .btn-modal-save {
+    flex: 1 1 140px;
+  }
+}
+
+/* Layar sangat sempit (360px): tombol aksi kartu rapat full-width bertumpuk rapi */
+@media (max-width: 400px) {
+  .meeting-card-bottom,
+  .card-bottom {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .meeting-open-button {
+    width: 100%;
+    justify-content: center;
+  }
+  .card-date {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+}
