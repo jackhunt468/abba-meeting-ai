@@ -5782,7 +5782,7 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="workspace-column ws-col-right">
+              <div className="workspace-column ws-col-right ws-detail-stack">
                 <div className="notula-box ws-intel-panel">
                   <div className="notula-header">
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -6675,7 +6675,7 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="workspace-column">
+              <div className="workspace-column ws-col-right ws-detail-stack">
                 <div className={'notula-box' + guideTargetClass('meeting-brief')}>
                   <div className="notula-header panel-head">
                     <span className="panel-head-icon is-green" aria-hidden="true"><FileText size={16} /></span>
