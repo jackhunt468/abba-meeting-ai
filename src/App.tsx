@@ -2765,6 +2765,16 @@ export default function App() {
   const pushToast = useCallback((message: string, type: ToastKind = 'info') => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const isMobileViewport = typeof window !== 'undefined' && window.matchMedia('(max-width: 640px)').matches;
+    // <=640px: toast melayang tepat di bawah capsule-nav sticky (tingginya
+    // membungkus di mobile) agar tidak menimpa header; CSS memakai variabel
+    // ini sebagai `top` stack (fallback 132px bila header belum ter-render).
+    if (isMobileViewport) {
+      const nav = document.querySelector('.capsule-nav');
+      const navBottom = nav ? nav.getBoundingClientRect().bottom : 0;
+      if (navBottom > 0) {
+        document.documentElement.style.setProperty('--toast-top', `${Math.round(navBottom + 8)}px`);
+      }
+    }
     const durationMs = isMobileViewport
       ? (type === 'error' || type === 'warning' ? 3000 : 2500)
       : 4500;

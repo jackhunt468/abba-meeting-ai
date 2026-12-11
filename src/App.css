@@ -6557,3 +6557,64 @@
   .moments-panel { margin-bottom: 8px !important; }
   .moments-list { max-height: 24dvh !important; }
 }
+
+/* ============================================================
+   Final <=640px: toast tidak menimpa header, transkrip tetap utama.
+   Header mobile (brand + nav-actions wrap) lebih tinggi dari 76px,
+   jadi toast diturunkan ke bawah header nyata lewat variabel
+   --toast-top yang dihitung dari JS (tinggi capsule-nav + 8px);
+   fallback CSS 132px bila variabel belum terisi. Selector toast &
+   urutan kolom sengaja diulang paling akhir agar menang cascade dari
+   semua blok 640px/900px sebelumnya. Desktop tidak berubah.
+   ============================================================ */
+@media (max-width: 640px) {
+  .toast-stack {
+    top: var(--toast-top, calc(132px + env(safe-area-inset-top, 0px))) !important;
+    left: 50% !important;
+    transform: translateX(-50%) !important;
+    width: max-content !important;
+    max-width: calc(100vw - 24px) !important;
+    align-items: center !important;
+    gap: 6px !important;
+    pointer-events: none !important;
+    z-index: 1000 !important;
+  }
+  .toast-notification {
+    position: relative !important;
+    width: auto !important;
+    max-width: min(92vw, 400px) !important;
+    min-width: 0 !important;
+    box-sizing: border-box !important;
+    padding: 6px 10px !important;
+    border-radius: 10px !important;
+    font-size: 0.78rem !important;
+    font-weight: 600 !important;
+    line-height: 1.35 !important;
+    text-align: center !important;
+    white-space: normal !important;
+    overflow-wrap: anywhere !important;
+    word-break: break-word !important;
+    display: -webkit-box !important;
+    -webkit-line-clamp: 2 !important;
+    -webkit-box-orient: vertical !important;
+    overflow: hidden !important;
+    pointer-events: none !important;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35) !important;
+  }
+  .ws-col-left { display: flex !important; flex-direction: column !important; gap: 10px !important; }
+  .ws-col-left > .transcript-box { order: -1 !important; min-height: 0 !important; }
+  .ws-col-left > .recorder-box { order: 1 !important; padding: 8px 10px !important; }
+  .ws-col-left > .upload-material-box { order: 2 !important; }
+  .ws-col-left .capture-dropzone-text,
+  .ws-col-left .capture-notice,
+  .ws-col-left .android-transcription-note {
+    font-size: 0.72rem !important;
+    line-height: 1.4 !important;
+    display: -webkit-box !important;
+    -webkit-line-clamp: 2 !important;
+    -webkit-box-orient: vertical !important;
+    overflow: hidden !important;
+    overflow-wrap: anywhere !important;
+    word-break: break-word !important;
+  }
+}
