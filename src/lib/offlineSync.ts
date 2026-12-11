@@ -3,6 +3,7 @@ import { getSupabaseClient, isSupabaseConfigured } from './supabase';
 export const OFFLINE_SYNC_QUEUE_STORAGE = 'abba_offline_sync_queue';
 export const OFFLINE_SYNC_ERROR_STORAGE = 'abba_offline_sync_error';
 export const SYNC_QUEUE_EVENT = 'abba-sync-queue';
+export const SYNC_ERROR_EVENT = 'abba-sync-error';
 
 const MAX_QUEUE_ENTRIES = 200;
 const MAX_SYNC_ATTEMPTS = 3;
@@ -35,6 +36,21 @@ export interface SyncErrorInfo {
   message: string;
   at: number;
   dropped: number;
+  table?: string;
+  operation?: string;
+  attempts?: number;
+  meetingId?: string;
+}
+
+/** Detail satu kegagalan sinkronisasi, dikirim ke Panel Log Error (modul Cloud Sync). */
+export interface SyncFailureDetail {
+  detail: string;
+  table: string;
+  operation: string;
+  meetingId: string;
+  attempts: number;
+  dropped: boolean;
+  at: number;
 }
 
 const readSyncError = (): SyncErrorInfo | null => {
@@ -47,7 +63,11 @@ const readSyncError = (): SyncErrorInfo | null => {
     return {
       message: parsed.message,
       at: typeof parsed.at === 'number' ? parsed.at : Date.now(),
-      dropped: typeof parsed.dropped === 'number' ? parsed.dropped : 0
+      dropped: typeof parsed.dropped === 'number' ? parsed.dropped : 0,
+      table: typeof parsed.table === 'string' ? parsed.table : undefined,
+      operation: typeof parsed.operation === 'string' ? parsed.operation : undefined,
+      attempts: typeof parsed.attempts === 'number' ? parsed.attempts : undefined,
+      meetingId: typeof parsed.meetingId === 'string' ? parsed.meetingId : undefined
     };
   } catch {
     return null;
@@ -62,6 +82,67 @@ const writeSyncError = (error: SyncErrorInfo | null) => {
   } catch (caught) {
     console.warn('Status error sinkronisasi gagal disimpan:', caught);
   }
+};
+
+/**
+ * Laporkan kegagalan sinkronisasi ke pendengar (Panel Log Error modul
+ * "Cloud Sync") dengan error asli: tabel, operasi, meetingId, percobaan,
+ * dan status/code Supabase bila ada. Detail tetap disimpan agar badge
+ * SYNC bisa menampilkannya setelah aplikasi dimuat ulang.
+ */
+const reportSyncFailure = (detail: SyncFailureDetail) => {
+  writeSyncError({
+    message: detail.detail,
+    table: detail.table,
+    operation: detail.operation,
+    attempts: detail.attempts,
+    meetingId: detail.meetingId,
+    at: detail.at,
+    dropped: readSyncError()?.dropped ?? 0
+  });
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent<SyncFailureDetail>(SYNC_ERROR_EVENT, { detail }));
+  }
+};
+
+/** Format satu kegagalan Supabase menjadi teks detail teknis yang utuh. */
+const describeSupabaseFailure = (context: string, error: unknown): string => {
+  if (error && typeof error === 'object') {
+    const record = error as Record<string, unknown>;
+    const parts = [context];
+    const status = record.status ?? record.statusCode;
+    if (typeof status === 'number' || (typeof status === 'string' && status)) parts.push('HTTP ' + String(status));
+    const code = record.code;
+    if (typeof code === 'string' && code) parts.push('code=' + code);
+    const message = typeof record.message === 'string' && record.message
+      ? record.message
+      : error instanceof Error ? error.message : '';
+    if (message) parts.push(message);
+    const hint = [record.details, record.hint].filter(
+      (value): value is string => typeof value === 'string' && Boolean(value)
+    );
+    if (hint.length) parts.push(hint.join(' · '));
+    if (parts.length > 1) return parts.join(' · ');
+  }
+  return context + ' · ' + (error instanceof Error ? error.message : String(error ?? 'tanpa detail'));
+};
+
+const isPermanentSyncError = (message: string): boolean =>
+  /permission denied|violates row-level security|does not exist|invalid input|violates (?:unique|check|not-null|foreign-key) constraint|duplicate key|payload too large|request entity too large|invalid.*(?:payload|json)/i.test(message);
+
+/** Reset hitungan percobaan seluruh antrean (tombol Coba Lagi di Panel Log). */
+export const retrySyncQueue = () => {
+  const reset = readQueue().map((entry) => ({ ...entry, attempts: 0 }));
+  writeQueue(reset);
+  return reset.length;
+};
+
+/** Buang seluruh antrean yang gagal (tombol Bersihkan Antrean di Panel Log). */
+export const clearSyncQueue = (reason = 'dibersihkan pengguna dari Panel Log Error') => {
+  const removed = readQueue().length;
+  writeQueue([]);
+  writeSyncError(removed > 0 ? { message: reason, at: Date.now(), dropped: removed } : null);
+  return removed;
 };
 
 export const getSyncError = (): SyncErrorInfo | null => readSyncError();
@@ -251,9 +332,28 @@ export const flushSyncQueue = async (): Promise<number> => {
             .delete()
             .eq('id', entry.meetingId)
             .eq('namespace', entry.namespace);
-          if (result.error) throw result.error;
+          if (result.error) {
+            throw new Error(describeSupabaseFailure(
+              `Supabase ${MEETINGS_TABLE} delete id=${entry.meetingId}`,
+              result.error
+            ));
+          }
         } else {
-          if (!entry.payload) continue;
+          if (!entry.payload) {
+            const detail = `Payload kosong untuk ${MEETINGS_TABLE} upsert meetingId=${entry.meetingId} (entry=${entry.id})`;
+            droppedCount += 1;
+            reportSyncFailure({
+              detail,
+              table: MEETINGS_TABLE,
+              operation: 'upsert',
+              meetingId: entry.meetingId,
+              attempts: entry.attempts + 1,
+              dropped: true,
+              at: Date.now()
+            });
+            writeSyncError({ message: detail, table: MEETINGS_TABLE, operation: 'upsert', attempts: entry.attempts + 1, meetingId: entry.meetingId, at: Date.now(), dropped: droppedCount });
+            continue;
+          }
           // Hanya kirim kolom yang valid; buang kunci asing agar upsert diterima.
           let payload: Record<string, unknown> = pickUpsertPayload(entry.payload);
           let result = await client.from(MEETINGS_TABLE)
@@ -274,26 +374,44 @@ export const flushSyncQueue = async (): Promise<number> => {
               .upsert(payload, { onConflict: 'id' });
             retryMessage = result.error?.message ?? '';
           }
-          if (result.error) throw new Error(retryMessage || 'Upsert ditolak Supabase.');
+          if (result.error) {
+            throw new Error(describeSupabaseFailure(
+              `Supabase ${MEETINGS_TABLE} upsert id=${entry.meetingId}`,
+              result.error
+            ));
+          }
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         const attempts = entry.attempts + 1;
-        if (attempts >= MAX_SYNC_ATTEMPTS) {
-          // Item yang tetap gagal setelah 3 percobaan dibuang agar tidak stuck.
+        const operation = entry.action === 'delete' ? 'delete' : 'upsert';
+        const permanent = isPermanentSyncError(message);
+        if (permanent || attempts >= MAX_SYNC_ATTEMPTS) {
           droppedCount += 1;
-          writeSyncError({ message, at: Date.now(), dropped: droppedCount });
-          console.warn('Item antrean sinkronisasi dibuang setelah 3 percobaan:', entry.meetingId, message);
+          reportSyncFailure({
+            detail: message,
+            table: MEETINGS_TABLE,
+            operation,
+            meetingId: entry.meetingId,
+            attempts,
+            dropped: true,
+            at: Date.now()
+          });
+          writeSyncError({ message, table: MEETINGS_TABLE, operation, attempts, meetingId: entry.meetingId, at: Date.now(), dropped: droppedCount });
+          console.warn('Item antrean sinkronisasi dibuang (' + (permanent ? 'error permanen' : 'percobaan habis') + '):', entry.meetingId, message);
           continue;
         }
-        writeSyncError({ message, at: Date.now(), dropped: droppedCount });
-        console.warn('Sinkronisasi Supabase tertunda (' + attempts + '/' + MAX_SYNC_ATTEMPTS + '):', entry.meetingId, message);
+        reportSyncFailure({
+          detail: message,
+          table: MEETINGS_TABLE,
+          operation,
+          meetingId: entry.meetingId,
+          attempts,
+          dropped: false,
+          at: Date.now()
+        });
+        console.warn('Sinkronisasi Supabase tertunda (' + attempts + '/' + MAX_SYNC_ATTEMPTS + '):', MEETINGS_TABLE, operation, entry.meetingId, message);
         remaining.push({ ...entry, attempts });
-        if (isUnknownColumnError(message) || /permission denied|violates row-level security/i.test(message)) {
-          // Konfigurasi/skema belum siap: hentikan percobaan beruntun pada batch ini.
-          remaining.push(...queue.slice(index + 1).map((item) => ({ ...item, attempts: item.attempts + 1 })));
-          break;
-        }
       }
     }
     writeQueue(remaining);

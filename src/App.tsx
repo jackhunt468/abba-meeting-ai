@@ -13,8 +13,16 @@ import {
   flushSyncQueue,
   getSyncQueueLength,
   getSyncErrorDetail,
-  SYNC_QUEUE_EVENT
+  retrySyncQueue,
+  clearSyncQueue,
+  clearSyncError,
+  SYNC_QUEUE_EVENT,
+  SYNC_ERROR_EVENT,
+  type SyncFailureDetail
 } from './lib/offlineSync';
+
+// Penanda versi/build singkat (disuntikkan vite.config.ts saat build).
+const APP_BUILD_VERSION: string = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev';
 import { supabase, isSupabaseConfigured, getSupabaseClient } from './lib/supabase';
 import { Mp3Encoder } from '@breezystack/lamejs';
 
@@ -2783,7 +2791,36 @@ export default function App() {
     };
   }, []);
 
-  // Setiap perubahan status error antrean Supabase dicatat sekali di Panel Log.
+  // Setiap kegagalan sinkronisasi dari lib offlineSync dicatat ke Panel Log
+  // Error (modul "Cloud Sync") dengan error asli: tabel, operasi, meeting,
+  // percobaan, status/code Supabase, dan keterangan dibuang/dicoba lagi.
+  useEffect(() => {
+    const handleSyncFailure = (event: Event) => {
+      const detail = (event as CustomEvent<SyncFailureDetail>).detail;
+      if (!detail) return;
+      appendDiagnosticLog({
+        level: detail.dropped ? 'error' : 'warning',
+        module: 'Cloud Sync',
+        action: 'Sinkronisasi ' + detail.table + ' · ' + detail.operation,
+        message: detail.dropped
+          ? 'Item antrean sync dibuang agar antrean tidak macet: ' + detail.meetingId
+          : 'Sinkronisasi cloud tertunda (percobaan ' + detail.attempts + '), perubahan tetap tersimpan lokal.',
+        detail: detail.detail
+          + ' · tabel=' + detail.table
+          + ' · operasi=' + detail.operation
+          + ' · meetingId=' + detail.meetingId
+          + ' · percobaan=' + detail.attempts
+          + (detail.dropped ? ' · dibuang=dropped' : ' · akan dicoba ulang otomatis')
+      });
+      setSyncQueueCount(getSyncQueueLength());
+      setSyncErrorDetail(getSyncErrorDetail());
+    };
+    window.addEventListener(SYNC_ERROR_EVENT, handleSyncFailure);
+    return () => window.removeEventListener(SYNC_ERROR_EVENT, handleSyncFailure);
+  }, []);
+
+  // Status error antrean tersimpan (mis. setelah aplikasi dimuat ulang)
+  // juga dicatat sekali di Panel Log.
   useEffect(() => {
     if (!syncErrorDetail) return;
     appendDiagnosticLog({
@@ -5348,6 +5385,46 @@ export default function App() {
     }
   };
 
+  const handleRetrySyncQueue = async () => {
+    if (!auth) { pushToast('Login terlebih dahulu untuk sinkronisasi cloud.', 'warning'); return; }
+    const reset = retrySyncQueue();
+    clearSyncError();
+    appendDiagnosticLog({
+      level: 'info',
+      module: 'Cloud Sync',
+      action: 'Coba ulang antrean sync',
+      message: 'Percobaan ulang manual: ' + reset + ' item antrean direset.',
+      detail: 'Antrean SYNC ' + reset + ' item · versi ' + APP_BUILD_VERSION
+    });
+    pushToast('Mencoba ulang ' + reset + ' perubahan…', 'info');
+    await flushSyncQueue().catch((error) => {
+      appendDiagnosticLog({
+        level: 'warning',
+        module: 'Cloud Sync',
+        action: 'Kirim ulang antrean sync',
+        message: 'Percobaan sinkronisasi ulang manual gagal.',
+        detail: describeDiagnosticError(error)
+      });
+    });
+    setSyncQueueCount(getSyncQueueLength());
+    setSyncErrorDetail(getSyncErrorDetail());
+    pushToast(getSyncQueueLength() > 0 ? 'Masih ada antrean tertunda — lihat Panel Log Error (Cloud Sync).' : 'Antrean sinkronisasi berhasil dikirim.', getSyncQueueLength() > 0 ? 'warning' : 'success');
+  };
+
+  const handleClearSyncQueue = () => {
+    const removed = clearSyncQueue();
+    appendDiagnosticLog({
+      level: 'warning',
+      module: 'Cloud Sync',
+      action: 'Bersihkan antrean sync',
+      message: removed > 0 ? removed + ' item antrean sync dibersihkan pengguna.' : 'Antrean sync sudah kosong.',
+      detail: 'Item yang dibersihkan tidak akan dikirim ke Supabase; data lokal tetap utuh · versi ' + APP_BUILD_VERSION
+    });
+    setSyncQueueCount(0);
+    setSyncErrorDetail(getSyncErrorDetail());
+    pushToast(removed > 0 ? removed + ' item antrean dibersihkan. Data lokal tetap utuh.' : 'Antrean sync sudah kosong.', removed > 0 ? 'warning' : 'info');
+  };
+
   // Klik badge SYNC: tampilkan penyebab spesifik, lalu coba kirim ulang antrean.
   const handleSyncBadgeClick = async () => {
     if (!auth) {
@@ -5413,9 +5490,9 @@ export default function App() {
       appendDiagnosticLog({
         level: 'error',
         module: 'Cloud Sync',
-        action: 'Sinkronkan Cloud',
+        action: 'Sinkronisasi ' + 'meetings' + ' · select',
         message: 'Gagal memuat riwayat rapat dari Supabase.',
-        detail: describeDiagnosticError(error)
+        detail: 'Tabel meetings · operasi select · ' + describeDiagnosticError(error) + ' · versi ' + APP_BUILD_VERSION
       });
       pushToast('Gagal sinkronisasi cloud.', 'error');
     }
@@ -5726,7 +5803,7 @@ export default function App() {
             <div className="brand-icon"><img src="/logo-abba.png" alt="" /></div>
             <div>
               <div className="brand-title">ABBA Smart Meeting</div>
-              <div className="brand-sub">{t('appSubtitle')}</div>
+              <div className="brand-sub app-version-sub">{t('appSubtitle')} · {APP_BUILD_VERSION}</div>
             </div>
           </div>
           <div className="nav-actions">
@@ -5987,7 +6064,7 @@ export default function App() {
           <div className="brand-icon"><img src="/logo-abba.png" alt="" /></div>
           <div>
             <div className="brand-title">ABBA Smart Meeting</div>
-            <div className="brand-sub">{t('appSubtitle')}</div>
+            <div className="brand-sub app-version-sub">{t('appSubtitle')} · {APP_BUILD_VERSION}</div>
           </div>
         </div>
         <div className="nav-actions">
@@ -5995,16 +6072,26 @@ export default function App() {
             <i /> {isOnline ? t('networkOnline') : t('networkOffline')}
           </span>
           {syncQueueCount > 0 && (
-            <button
-              type="button"
-              className="sync-queue-badge"
-              onClick={() => void handleSyncBadgeClick()}
-              title={syncErrorDetail
-                ? 'Sinkronisasi tertunda — klik untuk detail: ' + syncErrorDetail
-                : 'Perubahan menunggu dikirim ke Supabase — klik untuk mencoba ulang'}
-            >
-              SYNC {syncQueueCount}
-            </button>
+            <>
+              <button
+                type="button"
+                className="sync-queue-badge"
+                onClick={() => void handleSyncBadgeClick()}
+                title={syncErrorDetail
+                  ? 'Sinkronisasi tertunda — klik untuk detail: ' + syncErrorDetail
+                  : 'Perubahan menunggu dikirim ke Supabase — klik untuk mencoba ulang'}
+              >
+                SYNC {syncQueueCount}
+              </button>
+              <button
+                type="button"
+                className="action-pill pill-secondary sync-queue-retry"
+                onClick={() => void handleRetrySyncQueue()}
+                title="Reset percobaan lalu kirim ulang antrean SYNC ke Supabase"
+              >
+                Coba Lagi Sync
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -7006,6 +7093,10 @@ export default function App() {
             </div>
 
             <div className="settings-accordion">
+              <div className="app-version-line" aria-label="Versi aplikasi">
+                <span>Versi aplikasi: <strong>{APP_BUILD_VERSION}</strong></span>
+                <span className="app-version-hint">Bandingkan kode ini dengan penanda versi di perangkat lain untuk memastikan build terbaru.</span>
+              </div>
               <div className="accordion-card">
                 <button type="button" className="accordion-header" onClick={() => setOpenSettingsAccordion(openSettingsAccordion === 'ai' ? null : 'ai')}>
                   <span className="accordion-title">🔑 Koneksi AI & Gemini API Key</span>
@@ -7479,6 +7570,40 @@ export default function App() {
               Pantau error per modul aplikasi: panggilan AI, sinkronisasi cloud, audio lokal, impor/ekspor, dan runtime UI.
               Log terbaru disimpan maksimal {DIAGNOSTIC_LOG_LIMIT} baris.
             </p>
+
+            {(syncQueueCount > 0 || syncErrorDetail) && (
+              <div className="sync-queue-actions" role="group" aria-label="Aksi antrean sinkronisasi">
+                <span className="sync-queue-actions-label">
+                  Antrean SYNC: {syncQueueCount} item{syncErrorDetail ? ' — ' + syncErrorDetail : ''}
+                </span>
+                <button type="button" className="log-btn" onClick={() => void handleRetrySyncQueue()} disabled={syncQueueCount === 0}>
+                  Coba Lagi Sync
+                </button>
+                <button type="button" className="log-btn log-btn-danger" onClick={handleClearSyncQueue} disabled={syncQueueCount === 0}>
+                  <Trash2 size={14} /> Bersihkan Antrean
+                </button>
+                <button type="button" className="log-btn" onClick={() => setShowLogPanel(false)}>
+                  Tutup
+                </button>
+              </div>
+            )}
+
+            {(syncQueueCount > 0 || syncErrorDetail) && (
+              <div className="sync-queue-actions" role="group" aria-label="Aksi antrean sinkronisasi">
+                <span className="sync-queue-actions-label">
+                  Antrean SYNC: {syncQueueCount} item{syncErrorDetail ? ' — ' + syncErrorDetail : ''}
+                </span>
+                <button type="button" className="log-btn" onClick={() => void handleRetrySyncQueue()} disabled={syncQueueCount === 0}>
+                  Coba Lagi Sync
+                </button>
+                <button type="button" className="log-btn log-btn-danger" onClick={handleClearSyncQueue} disabled={syncQueueCount === 0}>
+                  <Trash2 size={14} /> Bersihkan Antrean
+                </button>
+                <button type="button" className="log-btn" onClick={() => setShowLogPanel(false)}>
+                  Tutup
+                </button>
+              </div>
+            )}
 
             <div className="log-filter-chips" role="group" aria-label="Filter modul log">
               <button
