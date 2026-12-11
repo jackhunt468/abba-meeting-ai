@@ -2576,16 +2576,19 @@ export default function App() {
   const [ingestProgress, setIngestProgress] = useState(0);
   const [syncProgress, setSyncProgress] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
-  const [isUploadOpen, setIsUploadOpen] = useState(true);
+  const [isUploadOpen, setIsUploadOpen] = useState(() => typeof window === 'undefined' || window.innerWidth > 640);
   const [isOnline, setIsOnline] = useState(() => navigator.onLine);
   const [viewerMeeting, setViewerMeeting] = useState<Meeting | null>(null);
   const [viewerCodeInput, setViewerCodeInput] = useState('');
   const [viewerError, setViewerError] = useState('');
   const [viewerLoading, setViewerLoading] = useState(false);
   const [syncQueueCount, setSyncQueueCount] = useState(0);
-  // Panel hemat tampilan di mobile: kunci 'brief' | 'viewer' | 'recent'.
-  // Default terbuka; tombol hanya tampil <=640px (CSS) sehingga desktop tak berubah.
-  const [compactPanels, setCompactPanels] = useState<Record<string, boolean>>({});
+  // Panel hemat tampilan: kunci 'brief' | 'viewer' | 'recent'.
+  // Di Android <=640px tertutup default agar layar bersih; desktop terbuka.
+  const [compactPanels, setCompactPanels] = useState<Record<string, boolean>>(() =>
+    typeof window !== 'undefined' && window.innerWidth <= 640
+      ? ({ brief: true, viewer: true, recent: true } as Record<string, boolean>)
+      : ({} as Record<string, boolean>));
   const toggleCompactPanel = (key: string) =>
     setCompactPanels((prev) => ({ ...prev, [key]: !prev[key] }));
   const isCompactCollapsed = (key: string) => Boolean(compactPanels[key]);
@@ -6101,7 +6104,7 @@ export default function App() {
           )}
           <button
             type="button"
-            className={'action-pill pill-secondary' + guideTargetClass('home-sync')}
+            className={'action-pill pill-secondary mac-dup-nav' + guideTargetClass('home-sync')}
             onClick={() => void handleSyncCloud()}
             title="Sinkronkan Cloud"
           >
@@ -6120,7 +6123,7 @@ export default function App() {
           {installAvailable && (
             <button
               type="button"
-              className="action-pill pill-install"
+              className="action-pill pill-install android-secondary-nav"
               onClick={() => {
                 const prompt = installPromptRef.current;
                 if (!prompt) return;
@@ -6138,7 +6141,7 @@ export default function App() {
           )}
           <button
             type="button"
-            className="action-pill pill-secondary"
+            className="action-pill pill-secondary android-secondary-nav"
             onClick={() => { setGuideMode(true); setGuideStep(1); setGuideListOpen(false); }}
             title="Panduan interaktif penggunaan aplikasi"
           >
@@ -6146,7 +6149,7 @@ export default function App() {
           </button>
           <button
             type="button"
-            className={'action-pill log-badge-btn' + (errorLogCount > 0 ? ' has-alerts' : '')}
+            className={'action-pill mac-dup-nav log-badge-btn' + (errorLogCount > 0 ? ' has-alerts' : '')}
             onClick={() => setShowLogPanel(true)}
             title="Buka Panel Log Error terpusat"
             aria-haspopup="dialog"
@@ -6360,7 +6363,7 @@ export default function App() {
                       <span>Live Caption</span>
                     </label>
                     <label
-                      className={`live-caption-toggle ${recordSystemAudio ? 'is-on' : ''}` + guideTargetClass('meeting-record')}
+                      className={`live-caption-toggle ${recordSystemAudio ? 'is-on' : ''} android-secondary-control` + guideTargetClass('meeting-record')}
                       title="Tangkap suara Zoom/Meet/YouTube dari tab atau layar (getDisplayMedia) lalu campur dengan mikrofon."
                     >
                       <input
@@ -6604,6 +6607,22 @@ export default function App() {
                         <ArrowDown size={13} />
                       </button>
                     </div>
+                  </div>
+
+                  <div className="transcript-live-status-strip" role="status" aria-live="polite">
+                    <span className={'live-dot' + (isRecording || isLiveListening ? ' is-active' : '')} aria-hidden="true" />
+                    <span className="transcript-live-status-main">
+                      {isRecording
+                        ? (isLiveListening ? 'LIVE — mendengarkan' : 'LIVE — merekam')
+                        : segments.length
+                          ? segments.length + ' segmen · ' + highlightedSegments.length + ' ⭐ momen'
+                          : 'Siaga — tekan Rekam di dock bawah'}
+                    </span>
+                    {(liveInterim || segments.length > 0) && (
+                      <span className="transcript-live-status-caption">
+                        {liveInterim ? tailText(liveInterim) : segments.length > 0 ? tailText(segments[segments.length - 1].text) : ''}
+                      </span>
+                    )}
                   </div>
 
                   {highlightedSegments.length > 0 && (
@@ -7154,6 +7173,52 @@ export default function App() {
               <div className="app-version-line" aria-label="Versi aplikasi">
                 <span>Versi aplikasi: <strong>{APP_BUILD_VERSION}</strong></span>
                 <span className="app-version-hint">Bandingkan kode ini dengan penanda versi di perangkat lain untuk memastikan build terbaru.</span>
+              </div>
+              <div className="accordion-card settings-android-card">
+                <div className="accordion-header settings-android-head">
+                  <span className="accordion-title">🎙️ Kontrol Rapat — khusus Android</span>
+                </div>
+                <div className="accordion-body">
+                  <p className="settings-help">Kontrol lanjutan rapat dipindah ke sini agar layar utama Android bersih dan fokus ke Live Transcript. Di ruang rapat Android, aksi utama cukup lewat dock bawah (Rekam/Stop, Momen, Sync, Log).</p>
+                  <div className="settings-android-grid">
+                    <button type="button" className="settings-data-button settings-android-btn" disabled={isCorrecting || !segments.length} onClick={() => { setShowSettingsModal(false); void correctTranscriptWithAI(); }} title="Kalibrasi transkrip dengan AI (butuh segmen transkrip)">
+                      ✨ Kalibrasi AI
+                    </button>
+                    <button type="button" className="settings-data-button settings-android-btn" disabled={!segments.length} onClick={() => { setShowSettingsModal(false); runSignalAudit(); }} title="Sorot kalimat ambigu dan beri saran perbaikan (tanpa API key)">
+                      🔍 Audit Sinyal{auditFindings.length > 0 ? ' (' + auditFindings.length + ')' : ''}
+                    </button>
+                    <button type="button" className="settings-data-button settings-android-btn" aria-pressed={recordSystemAudio} disabled={isRecording || typeof navigator.mediaDevices?.getDisplayMedia !== 'function'} onClick={() => setRecordSystemAudio((value) => !value)} title="Tangkap suara Zoom/Meet/YouTube dari tab atau layar, lalu campur dengan mikrofon saat merekam">
+                      🔊 Suara Sistem: {recordSystemAudio ? 'ON' : 'OFF'}
+                    </button>
+                    <button type="button" className="settings-data-button settings-android-btn" disabled={!selectedMeeting || isSyncingAudio || (!audioUrl && activeAudioBlobRef.current?.meetingId !== selectedMeeting?.id)} onClick={() => { setShowSettingsModal(false); void syncAudioTranscript(); }} title="Sync Audio Akurat: buat ulang transkrip dari rekaman sesi ini memakai AI">
+                      <Volume2 size={14} /> {isSyncingAudio ? 'Memproses ' + syncProgress + '%' : 'Sync Audio Akurat'}
+                    </button>
+                    {installAvailable ? (
+                      <button type="button" className="settings-data-button settings-android-btn" onClick={() => {
+                        setShowSettingsModal(false);
+                        const prompt = installPromptRef.current;
+                        if (!prompt) return;
+                        void prompt.prompt().then(() => prompt.userChoice).then((choice) => {
+                          if (choice.outcome === 'accepted') {
+                            installPromptRef.current = null;
+                            setInstallAvailable(false);
+                            pushToast('Aplikasi ABBA Smart Meeting dipasang di perangkat ini.', 'success');
+                          }
+                        }).catch((error) => console.warn('Instalasi aplikasi dibatalkan:', error));
+                      }}>
+                        <Download size={14} /> Instal Aplikasi
+                      </button>
+                    ) : (
+                      <button type="button" className="settings-data-button settings-android-btn" disabled title="Tombol instal muncul saat browser mendukung PWA (menu browser > Instal aplikasi)">
+                        <Download size={14} /> Instal Aplikasi — belum tersedia
+                      </button>
+                    )}
+                    <button type="button" className="settings-data-button settings-android-btn" onClick={() => { setShowSettingsModal(false); setGuideMode(true); setGuideStep(1); setGuideListOpen(false); }} title="Panduan interaktif penggunaan aplikasi">
+                      ? Panduan
+                    </button>
+                  </div>
+                  {!selectedMeeting && <p className="settings-help">Sync Audio Akurat aktif setelah membuka rapat. Kalibrasi AI & Audit Sinyal aktif setelah ada segmen transkrip.</p>}
+                </div>
               </div>
               <div className="accordion-card">
                 <button type="button" className="accordion-header" onClick={() => setOpenSettingsAccordion(openSettingsAccordion === 'ai' ? null : 'ai')}>
@@ -7754,8 +7819,8 @@ export default function App() {
           {selectedMeeting ? (
             <>
               {isRecording ? (
-                <button type="button" className="mac-dock-btn mac-dock-primary is-recording" onClick={stopRecording}>
-                  <Square size={15} aria-hidden="true" /> {t('stopRecording')}
+                <button type="button" className="mac-dock-btn mac-dock-primary is-recording" onClick={stopRecording} aria-label={t('stopRecording')} title={t('stopRecording')}>
+                  <Square size={16} aria-hidden="true" /> Stop
                 </button>
               ) : (
                 <button
@@ -7763,9 +7828,10 @@ export default function App() {
                   className="mac-dock-btn mac-dock-primary"
                   onClick={() => void startRecording()}
                   disabled={!localSaveReady}
-                  title={!localSaveReady ? 'Aktifkan penyimpanan lokal terlebih dahulu' : undefined}
+                  aria-label={t('startRecording')}
+                  title={!localSaveReady ? 'Aktifkan penyimpanan lokal terlebih dahulu' : t('startRecording')}
                 >
-                  <Mic size={15} aria-hidden="true" /> {t('startRecording')}
+                  <Mic size={16} aria-hidden="true" /> {language === 'id' ? 'Rekam' : 'Record'}
                 </button>
               )}
               <button
@@ -7775,7 +7841,7 @@ export default function App() {
                 disabled={!segments.length}
                 title="Tandai segmen terbaru sebagai momen penting (⭐) agar diprioritaskan di Intelligence Brief"
               >
-                ⭐ {language === 'id' ? 'Tandai Momen' : 'Mark Moment'}
+                ⭐ {language === 'id' ? 'Momen' : 'Moment'}
               </button>
             </>
           ) : (
@@ -7784,11 +7850,11 @@ export default function App() {
             </button>
           )}
           <button type="button" className="mac-dock-btn" onClick={() => void handleSyncCloud()} title="Sinkronkan Cloud">
-            🔄 {language === 'id' ? 'Sinkron Cloud' : 'Sync Cloud'}
+            🔄 Sync
             {syncQueueCount > 0 && <span className="mac-dock-badge">{syncQueueCount}</span>}
           </button>
           <button type="button" className="mac-dock-btn" onClick={() => setShowLogPanel(true)} title="Buka Panel Log Error terpusat" aria-haspopup="dialog">
-            <AlertTriangle size={14} aria-hidden="true" /> Log Error
+            <AlertTriangle size={15} aria-hidden="true" /> Log
             {errorLogCount > 0 && <span className="mac-dock-badge">{errorLogCount}</span>}
           </button>
         </div>
