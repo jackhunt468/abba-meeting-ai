@@ -6280,3 +6280,99 @@
 .sync-queue-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 10px 0 12px; padding: 12px; border: 1px solid rgba(245, 158, 11, 0.35); border-radius: 12px; background: rgba(245, 158, 11, 0.08); box-sizing: border-box; }
 .sync-queue-actions-label { flex: 1 1 220px; min-width: 0; font-size: 0.8rem; line-height: 1.5; color: #fde68a; overflow-wrap: anywhere; word-break: break-word; }
 .sync-queue-actions .log-btn { flex: 0 1 auto; height: auto; min-height: 40px; white-space: normal; overflow-wrap: anywhere; }
+
+/* ============================================================
+   Panel hemat tampilan (compact accordion) + panel utama melayang
+   untuk mobile <=640px. Di desktop semua panel tetap terbuka dan
+   dock/toggle/ringkasan disembunyikan, jadi tampilan desktop tak berubah.
+   Blok ini terakhir agar menang cascade dari blok 640px sebelumnya.
+   ============================================================ */
+.compact-toggle, .compact-summary, .mobile-action-dock { display: none; }
+@media print {
+  .mobile-action-dock, .compact-toggle, .compact-summary { display: none !important; }
+}
+@media (max-width: 640px) {
+  /* Ruang bawah halaman & area scroll: konten terakhir tidak tertutup dock
+     maupun bilah navigasi Android saat scroll sampai paling bawah. */
+  .app-shell, .content-container, .dashboard-view, .detail-view {
+    padding-bottom: calc(176px + env(safe-area-inset-bottom, 24px)) !important;
+    box-sizing: border-box;
+  }
+  .transcript-review-list { padding-bottom: calc(176px + env(safe-area-inset-bottom, 24px)) !important; box-sizing: border-box; }
+  .guide-tooltip { bottom: calc(188px + env(safe-area-inset-bottom, 0px)) !important; max-height: 68dvh !important; }
+
+  /* Panel terbuka: alur blok/flex normal, tanpa tumpang-tindih, jarak >=12px */
+  .workspace-column, .ws-col-left, .ws-col-right, .ws-detail-stack { gap: 12px !important; }
+  .ws-detail-stack .notula-box, .ws-detail-stack .ws-recent-panel { display: flex !important; flex-direction: column !important; gap: 12px !important; min-width: 0 !important; }
+  .ws-detail-stack .notula-content, .ws-detail-stack .empty-notula, .ws-detail-stack .ws-recent-list,
+  .upload-material-content-inner, .capture-queue { display: flex !important; flex-direction: column !important; gap: 12px !important; min-width: 0 !important; max-width: 100% !important; box-sizing: border-box; }
+  .ws-detail-stack .points-list { display: flex !important; flex-direction: column !important; gap: 12px !important; min-width: 0 !important; }
+  .ws-detail-stack .task-capsule-list { gap: 12px !important; }
+  .ws-detail-stack .section-tag { margin-bottom: 12px !important; }
+  .recorder-controls, .transcript-actions, .capture-queue-actions, .capture-file-card { display: flex !important; flex-wrap: wrap !important; gap: 12px !important; min-width: 0 !important; max-width: 100% !important; box-sizing: border-box; }
+  .capture-file-info { min-width: 0 !important; flex: 1 1 180px !important; overflow-wrap: anywhere !important; word-break: break-word !important; }
+  .ws-col-left > *, .ws-col-right > *, .ws-detail-stack > * { min-width: 0 !important; max-width: 100% !important; box-sizing: border-box; }
+
+  /* Toggle ringkas + ringkasan status saat panel tertutup */
+  .compact-toggle {
+    display: inline-flex !important; align-items: center; justify-content: center; gap: 6px;
+    flex: 0 0 auto; max-width: 100%; min-width: 0; min-height: 40px; padding: 8px 14px;
+    border-radius: 9999px; border: 1px solid rgba(56, 189, 248, 0.4);
+    background: rgba(56, 189, 248, 0.12); color: #e0f2fe; font-size: 0.78rem; font-weight: 600;
+    cursor: pointer; white-space: normal; overflow-wrap: anywhere; box-sizing: border-box;
+  }
+  .compact-toggle svg { flex: 0 0 auto; }
+  .compact-head-row { display: flex !important; flex-wrap: wrap !important; align-items: center !important; gap: 12px !important; width: 100% !important; min-width: 0 !important; box-sizing: border-box; }
+  .compact-collapsed .compact-summary {
+    display: block !important; width: 100% !important; min-width: 0 !important; max-width: 100% !important;
+    color: #cbd5e1; font-size: 0.8rem; line-height: 1.5; font-weight: 400;
+    overflow-wrap: anywhere !important; word-break: break-word !important; white-space: normal !important; box-sizing: border-box;
+  }
+  .ws-viewer-card .compact-summary { flex: 1 1 140px !important; width: auto !important; }
+  .ws-recent-head .compact-summary { flex: 1 1 100% !important; order: 3; }
+  .ws-recent-head .compact-toggle { order: 4; }
+  .upload-material-header .compact-summary { flex: 1 1 100% !important; order: 4; }
+
+  /* Keadaan tertutup: isi panel disembunyikan, header + ringkasan tetap terlihat */
+  .ws-detail-stack .notula-box.compact-collapsed .notula-header { margin-bottom: 0 !important; padding-bottom: 0 !important; }
+  .notula-box.compact-collapsed .action-capsule-group { display: none !important; }
+  .notula-box.compact-collapsed .notula-content, .notula-box.compact-collapsed .empty-notula { display: none !important; }
+  .ws-viewer-card.compact-collapsed .ws-viewer-code, .ws-viewer-card.compact-collapsed .ws-viewer-copy { display: none !important; }
+  .ws-recent-panel.compact-collapsed .ws-recent-head { margin-bottom: 0 !important; padding-bottom: 0 !important; }
+  .ws-recent-panel.compact-collapsed .ws-recent-back { display: none !important; }
+  .ws-recent-panel.compact-collapsed .ws-recent-list, .ws-recent-panel.compact-collapsed .ws-recent-empty { display: none !important; }
+
+  /* Panel utama melayang: fixed di bawah layar, di atas gesture/nav Android.
+     z-index 50 tetap di bawah modal (100), panduan (60) dan toast (1000). */
+  .mobile-action-dock {
+    display: flex !important; flex-direction: column !important; gap: 10px !important;
+    position: fixed !important; left: 12px !important; right: 12px !important;
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px)) !important;
+    z-index: 50 !important; width: auto !important; max-width: 100% !important; min-width: 0 !important;
+    box-sizing: border-box !important; padding: 12px !important; border-radius: 18px !important;
+    border: 1px solid rgba(56, 189, 248, 0.35) !important;
+    background: rgba(8, 15, 30, 0.96) !important; color: #e2e8f0 !important;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55) !important; backdrop-filter: blur(14px);
+  }
+  .mac-dock-status { display: flex !important; flex-wrap: wrap !important; align-items: center !important; gap: 6px 10px !important; min-width: 0 !important; max-width: 100% !important; font-size: 0.8rem !important; line-height: 1.4 !important; }
+  .mac-dock-status-text { min-width: 0 !important; overflow-wrap: anywhere !important; word-break: break-word !important; white-space: normal !important; }
+  .mac-dock-timer { font-weight: 700; color: #f8fafc; font-variant-numeric: tabular-nums; }
+  .mac-dock-timer.is-recording { color: #fda4af; }
+  .mac-dock-part { font-size: 0.7rem; color: #fda4af; white-space: normal !important; overflow-wrap: anywhere !important; }
+  .mac-dock-version { margin-left: auto; font-size: 0.68rem; color: #7dd3fc; overflow-wrap: anywhere !important; word-break: break-all !important; }
+  .mac-dock-actions { display: flex !important; flex-wrap: wrap !important; gap: 8px !important; min-width: 0 !important; max-width: 100% !important; box-sizing: border-box !important; }
+  .mac-dock-btn {
+    flex: 1 1 68px !important; display: inline-flex !important; align-items: center !important; justify-content: center !important;
+    gap: 6px !important; min-width: 0 !important; max-width: 100% !important; min-height: 44px !important; height: auto !important;
+    padding: 8px 6px !important; border-radius: 12px !important; box-sizing: border-box !important;
+    border: 1px solid rgba(148, 163, 184, 0.35) !important; background: rgba(30, 41, 59, 0.9) !important;
+    color: #e2e8f0 !important; font-size: 0.72rem !important; font-weight: 600 !important; line-height: 1.35 !important;
+    white-space: normal !important; overflow-wrap: anywhere !important; word-break: break-word !important; cursor: pointer;
+  }
+  .mac-dock-btn svg { flex: 0 0 auto; }
+  .mac-dock-btn:active { transform: translateY(1px); }
+  .mac-dock-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+  .mac-dock-btn.mac-dock-primary { background: rgba(2, 132, 199, 0.85) !important; border-color: rgba(56, 189, 248, 0.65) !important; color: #f0f9ff !important; }
+  .mac-dock-btn.mac-dock-primary.is-recording { background: rgba(159, 18, 57, 0.9) !important; border-color: rgba(251, 113, 133, 0.65) !important; }
+  .mac-dock-badge { display: inline-flex !important; align-items: center !important; justify-content: center !important; min-width: 20px !important; height: auto !important; min-height: 20px !important; padding: 1px 6px !important; border-radius: 9999px !important; background: #f59e0b !important; color: #111827 !important; font-size: 0.68rem !important; font-weight: 700 !important; flex: 0 0 auto !important; box-sizing: border-box !important; overflow-wrap: anywhere !important; }
+}

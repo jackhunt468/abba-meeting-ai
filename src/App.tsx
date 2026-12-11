@@ -2583,6 +2583,12 @@ export default function App() {
   const [viewerError, setViewerError] = useState('');
   const [viewerLoading, setViewerLoading] = useState(false);
   const [syncQueueCount, setSyncQueueCount] = useState(0);
+  // Panel hemat tampilan di mobile: kunci 'brief' | 'viewer' | 'recent'.
+  // Default terbuka; tombol hanya tampil <=640px (CSS) sehingga desktop tak berubah.
+  const [compactPanels, setCompactPanels] = useState<Record<string, boolean>>({});
+  const toggleCompactPanel = (key: string) =>
+    setCompactPanels((prev) => ({ ...prev, [key]: !prev[key] }));
+  const isCompactCollapsed = (key: string) => Boolean(compactPanels[key]);
   const [syncErrorDetail, setSyncErrorDetail] = useState<string | null>(() => getSyncErrorDetail());
   const [liveInterim, setLiveInterim] = useState('');
   const [isLiveListening, setIsLiveListening] = useState(false);
@@ -6386,12 +6392,17 @@ export default function App() {
                   {transcriptStatus && <p className="transcript-status-line" role="status">{transcriptStatus}</p>}
                 </div>
 
-                <div className={'upload-material-box' + guideTargetClass('meeting-upload')}>
+                <div className={'upload-material-box' + guideTargetClass('meeting-upload') + (isUploadOpen ? '' : ' compact-collapsed')}>
                   <div className="upload-material-header">
                     <Upload size={15} />
                     <div>
                       <h4>{t('uploadPanelTitle')}</h4>
                       <p>{t('dropFiles')} · auto-save aktif</p>
+                      <span className="compact-summary">
+                        {captureFiles.length
+                          ? captureFiles.length + (language === 'id' ? ' file di antrean impor' : ' files in import queue')
+                          : (language === 'id' ? 'MP3 / M4A / PDF / DOCX siap diimpor' : 'MP3 / M4A / PDF / DOCX ready to import')}
+                      </span>
                     </div>
                     <button
                       type="button"
@@ -6763,13 +6774,28 @@ export default function App() {
               </div>
 
               <div className="workspace-column ws-col-right ws-detail-stack">
-                <div className={'notula-box' + guideTargetClass('meeting-brief')}>
+                <div className={'notula-box' + guideTargetClass('meeting-brief') + (isCompactCollapsed('brief') ? ' compact-collapsed' : '')}>
                   <div className="notula-header panel-head">
                     <span className="panel-head-icon is-green" aria-hidden="true"><FileText size={16} /></span>
                     <div className="panel-head-text">
                       <h3>{t('notes')}</h3>
                       <p>{t('notesSub')}</p>
+                      <span className="compact-summary">
+                        {executiveSummary
+                          ? keyPoints.length + ' poin pembahasan · ' + actionItems.length + ' tindak lanjut'
+                          : 'Belum ada ringkasan eksekutif'}
+                      </span>
                     </div>
+                    <button
+                      type="button"
+                      className="compact-toggle"
+                      aria-expanded={!isCompactCollapsed('brief')}
+                      aria-label={isCompactCollapsed('brief') ? 'Tampilkan Intelligence Brief' : 'Ringkas Intelligence Brief'}
+                      onClick={() => toggleCompactPanel('brief')}
+                    >
+                      <ChevronDown size={14} aria-hidden="true" />
+                      {isCompactCollapsed('brief') ? (language === 'id' ? 'Tampilkan' : 'Show') : (language === 'id' ? 'Ringkas' : 'Hide')}
+                    </button>
                     <div className="action-capsule-group">
                       <select
                         className="summary-style-select"
@@ -6864,8 +6890,26 @@ export default function App() {
                   )}
                 </div>
 
-                <section className={'ws-viewer-card' + guideTargetClass('meeting-brief')} aria-label={t('viewerCardTitle')}>
+                <section id="compact-viewer-panel" className={'ws-viewer-card' + guideTargetClass('meeting-brief') + (isCompactCollapsed('viewer') ? ' compact-collapsed' : '')} aria-label={t('viewerCardTitle')}>
                   <span className="ws-viewer-card-label">{t('viewerCardTitle')}</span>
+                  <div className="compact-head-row">
+                    <span className="compact-summary">
+                      {selectedMeeting.viewer_code
+                        ? (language === 'id' ? 'Kode: ' : 'Code: ') + selectedMeeting.viewer_code
+                        : (language === 'id' ? 'Kode Viewer belum dibuat' : 'Viewer code not created yet')}
+                    </span>
+                    <button
+                      type="button"
+                      className="compact-toggle"
+                      aria-expanded={!isCompactCollapsed('viewer')}
+                      aria-controls="compact-viewer-panel"
+                      aria-label={isCompactCollapsed('viewer') ? 'Tampilkan Mode Viewer' : 'Ringkas Mode Viewer'}
+                      onClick={() => toggleCompactPanel('viewer')}
+                    >
+                      <ChevronDown size={14} aria-hidden="true" />
+                      {isCompactCollapsed('viewer') ? (language === 'id' ? 'Tampilkan' : 'Show') : (language === 'id' ? 'Ringkas' : 'Hide')}
+                    </button>
+                  </div>
                   {selectedMeeting.viewer_code ? (
                     <>
                       <code className="ws-viewer-code">{selectedMeeting.viewer_code}</code>
@@ -6889,9 +6933,23 @@ export default function App() {
                   )}
                 </section>
 
-                <section className="ws-recent-panel" aria-label={t('recentMeetings')}>
+                <section id="compact-recent-panel" className={'ws-recent-panel' + (isCompactCollapsed('recent') ? ' compact-collapsed' : '')} aria-label={t('recentMeetings')}>
                   <div className="ws-recent-head">
                     <h4>🗂️ {t('recentMeetings')}</h4>
+                    <span className="compact-summary">
+                      {sortMeetingsDesc(meetings).filter((meeting) => meeting.id !== selectedMeeting.id).length} {language === 'id' ? 'riwayat lain' : 'other meetings'}
+                    </span>
+                    <button
+                      type="button"
+                      className="compact-toggle"
+                      aria-expanded={!isCompactCollapsed('recent')}
+                      aria-controls="compact-recent-panel"
+                      aria-label={isCompactCollapsed('recent') ? 'Tampilkan Riwayat Rapat Terkini' : 'Ringkas Riwayat Rapat Terkini'}
+                      onClick={() => toggleCompactPanel('recent')}
+                    >
+                      <ChevronDown size={14} aria-hidden="true" />
+                      {isCompactCollapsed('recent') ? (language === 'id' ? 'Tampilkan' : 'Show') : (language === 'id' ? 'Ringkas' : 'Hide')}
+                    </button>
                     <button
                       type="button"
                       className="ws-recent-back"
@@ -7677,6 +7735,64 @@ export default function App() {
           </div>
         </div>
       )}
+
+      <div className="mobile-action-dock no-print" role="toolbar" aria-label={language === 'id' ? 'Panel kontrol utama melayang' : 'Floating main control bar'}>
+        <div className="mac-dock-status" role="status" aria-live="polite">
+          <span className={'live-dot' + (isRecording ? ' is-active' : '')} aria-hidden="true" />
+          <span className="mac-dock-status-text">
+            {isRecording
+              ? (language === 'id' ? 'Sedang merekam' : 'Recording')
+              : selectedMeeting
+                ? (language === 'id' ? 'Siaga merekam' : 'Ready to record')
+                : 'Command Center'}
+          </span>
+          <span className={'mac-dock-timer' + (isRecording ? ' is-recording' : '')}>{formatAudioTimestamp(recordingSeconds)}</span>
+          {isRecording && <span className="mac-dock-part">Part {recordingPart}</span>}
+          <span className="mac-dock-version" title={'Versi aplikasi ' + APP_BUILD_VERSION}>{APP_BUILD_VERSION}</span>
+        </div>
+        <div className="mac-dock-actions">
+          {selectedMeeting ? (
+            <>
+              {isRecording ? (
+                <button type="button" className="mac-dock-btn mac-dock-primary is-recording" onClick={stopRecording}>
+                  <Square size={15} aria-hidden="true" /> {t('stopRecording')}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="mac-dock-btn mac-dock-primary"
+                  onClick={() => void startRecording()}
+                  disabled={!localSaveReady}
+                  title={!localSaveReady ? 'Aktifkan penyimpanan lokal terlebih dahulu' : undefined}
+                >
+                  <Mic size={15} aria-hidden="true" /> {t('startRecording')}
+                </button>
+              )}
+              <button
+                type="button"
+                className="mac-dock-btn"
+                onClick={markMoment}
+                disabled={!segments.length}
+                title="Tandai segmen terbaru sebagai momen penting (⭐) agar diprioritaskan di Intelligence Brief"
+              >
+                ⭐ {language === 'id' ? 'Tandai Momen' : 'Mark Moment'}
+              </button>
+            </>
+          ) : (
+            <button type="button" className="mac-dock-btn mac-dock-primary" onClick={openCreateMeetingModal}>
+              <Plus size={15} aria-hidden="true" /> {t('newMeeting')}
+            </button>
+          )}
+          <button type="button" className="mac-dock-btn" onClick={() => void handleSyncCloud()} title="Sinkronkan Cloud">
+            🔄 {language === 'id' ? 'Sinkron Cloud' : 'Sync Cloud'}
+            {syncQueueCount > 0 && <span className="mac-dock-badge">{syncQueueCount}</span>}
+          </button>
+          <button type="button" className="mac-dock-btn" onClick={() => setShowLogPanel(true)} title="Buka Panel Log Error terpusat" aria-haspopup="dialog">
+            <AlertTriangle size={14} aria-hidden="true" /> Log Error
+            {errorLogCount > 0 && <span className="mac-dock-badge">{errorLogCount}</span>}
+          </button>
+        </div>
+      </div>
 
       {toasts.map((toast) => (
         <div
