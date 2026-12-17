@@ -591,8 +591,8 @@ const MAX_GEMINI_CHUNK_BYTES = 15 * 1024 * 1024;
 // menjawab 404 diingat lalu dilewati agar tidak menambah delay di panggilan lain.
 // Model stabil yang terverifikasi dipakai lebih dulu agar tidak ada panggilan
 // yang pasti berakhir 404; model lain hanya jaring pengaman.
-const GEMINI_MODEL_CHAIN = ['gemini-2.5-flash', 'gemini-3.8-flash'];
-const GEMINI_TRANSCRIBE_MODEL = 'gemini-2.5-flash';
+const GEMINI_MODEL_CHAIN = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+const GEMINI_TRANSCRIBE_MODEL = 'gemini-3.5-flash-lite';
 const GEMINI_FALLBACK_MODELS = GEMINI_MODEL_CHAIN.slice(1);
 const geminiUnavailableModels = new Set<string>();
 const GEMINI_UNSUPPORTED_MODEL_PATTERN = /computer[-_]?use|computeruse/i;
@@ -984,6 +984,22 @@ const isRetryableGeminiStatus = (status: number) =>
 // Cooldown global setelah HTTP 429. Semua panggilan Gemini berikutnya
 // (transkrip, kalibrasi, sintesis, live caption) menunggu selama ini.
 const GEMINI_RATE_LIMIT_COOLDOWN_MS = 45_000;
+const GEMINI_HIGH_DEMAND_COOLDOWN_MS = 10_000;
+const GEMINI_HIGH_DEMAND_BACKOFF_MS = 1_500;
+let geminiHighDemandLoggedUntil = 0;
+const logGeminiHighDemandOnce = () => {
+  const now = Date.now();
+  if (now < geminiHighDemandLoggedUntil) return;
+  geminiHighDemandLoggedUntil = now + 30_000;
+  console.warn('[ABBA] Gemini high demand (HTTP 503); mencoba key/model lain...');
+  appendDiagnosticLog({
+    level: 'warning',
+    module: 'AI / Gemini',
+    action: 'High demand (HTTP 503)',
+    message: 'Gemini sedang high demand; mencoba key/model alternatif.',
+    detail: 'Permintaan AI dijeda singkat; sistem beralih otomatis bila key/model cadangan tersedia, rekaman & transkrip live tetap berjalan.'
+  });
+};
 const geminiKeyCooldownUntil = new Map<string, number>();
 let geminiCooldownLogged = false;
 let geminiCooldownToastShown = false;
@@ -1118,6 +1134,8 @@ const requestGeminiModel = async (
     if (response.status === 429) {
       // 429 dicatat saat rotasi key di callGeminiV1Beta; hindari log berulang di sini.
       console.warn(`[ABBA] Gemini ${modelName} kena HTTP 429; mencoba key cadangan bila tersedia.`);
+    } else if (response.status === 503) {
+      // 503 high demand ditangani saat rotasi key/model; hindari spam log di sini.
     } else {
       console.error(`[ABBA] Gemini ${modelName} gagal (HTTP ${response.status}):`, errorBody);
       appendDiagnosticLog({
@@ -1128,6 +1146,7 @@ const requestGeminiModel = async (
         detail: 'HTTP ' + response.status + ' · ' + humanizeGeminiErrorBody(errorBody)
       });
     }
+    if (response.status === 503) break;
     if (!isRetryableGeminiStatus(response.status)) break;
   }
   throw lastError;
@@ -1175,9 +1194,12 @@ const callGeminiV1Beta = async (
     const failures: string[] = [];
     let rateLimited = false;
     let keyRejected = false;
+    let highDemandCount = 0;
+    let modelAttemptCount = 0;
     for (const modelName of chain) {
       throwIfAborted(options.signal);
       if (geminiUnavailableModels.has(modelName)) continue;
+      modelAttemptCount += 1;
       try {
         options.onStatus?.('Memproses dengan ' + modelName + '...');
         return await requestGeminiModel(key, modelName, body, options.onStatus, options.signal);
@@ -1197,6 +1219,13 @@ const callGeminiV1Beta = async (
           lastRateLimitError = error instanceof Error ? error : new GeminiHttpError(429, message);
           break;
         }
+        if (status === 503 || /high demand|overloaded|service unavailable|temporarily unavailable/i.test(message)) {
+          highDemandCount += 1;
+          logGeminiHighDemandOnce();
+          failures.push(modelName + ': high demand (HTTP 503)');
+          await wait(GEMINI_HIGH_DEMAND_BACKOFF_MS);
+          continue;
+        }
         if (status === 404 || /not found|not supported|does not exist|unknown model/i.test(message)) {
           geminiUnavailableModels.add(modelName);
           console.warn(`[ABBA] Model ${modelName} tidak tersedia; dilewati pada panggilan berikutnya.`);
@@ -1205,6 +1234,13 @@ const callGeminiV1Beta = async (
         console.error(`[ABBA] Model ${modelName} gagal (status ${status}):`, message);
         failures.push(modelName + ': ' + message);
       }
+    }
+
+    if (modelAttemptCount > 0 && highDemandCount === modelAttemptCount) {
+      // Semua model pada key ini high demand: jeda singkat, lalu coba key cadangan.
+      markGeminiKeyRateLimited(key, GEMINI_HIGH_DEMAND_COOLDOWN_MS);
+      lastRateLimitError = new GeminiHttpError(503, 'Gemini high demand (HTTP 503)');
+      continue;
     }
 
     if (rateLimited) {
