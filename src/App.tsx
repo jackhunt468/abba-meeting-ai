@@ -22,6 +22,7 @@ import {
   SYNC_ERROR_EVENT,
   type SyncFailureDetail
 } from './lib/offlineSync';
+import { loadGeminiKeys, saveGeminiKeys, testGeminiApiKey, maskGeminiKey, type GeminiKeyEntry } from './lib/geminiKeys';
 
 // Penanda versi/build singkat (disuntikkan vite.config.ts saat build).
 const APP_BUILD_VERSION: string = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev';
@@ -983,30 +984,78 @@ const isRetryableGeminiStatus = (status: number) =>
 // Cooldown global setelah HTTP 429. Semua panggilan Gemini berikutnya
 // (transkrip, kalibrasi, sintesis, live caption) menunggu selama ini.
 const GEMINI_RATE_LIMIT_COOLDOWN_MS = 45_000;
-let geminiCooldownUntil = 0;
+const geminiKeyCooldownUntil = new Map<string, number>();
 let geminiCooldownLogged = false;
 let geminiCooldownToastShown = false;
+let geminiCooldownWasActive = false;
 
-const geminiCooldownRemainingMs = () => Math.max(0, geminiCooldownUntil - Date.now());
+// Pool key yang siap dipakai saat ini (diisi dari Pengaturan).
+let geminiRuntimePool: Array<{ id: string; label: string; key: string }> = [];
 
-const startGeminiCooldown = (ms = GEMINI_RATE_LIMIT_COOLDOWN_MS) => {
+const configureGeminiRuntimePool = (
+  entries: GeminiKeyEntry[],
+  activeId: string,
+  envKey = ''
+) => {
+  const byKey = new Map<string, { id: string; label: string; key: string }>();
+  const append = (entry: { id: string; label: string; key: string }) => {
+    const key = (entry.key || '').trim();
+    if (!key || byKey.has(key)) return;
+    byKey.set(key, { id: entry.id, label: entry.label, key });
+  };
+  const active = entries.find((entry) => entry.id === activeId);
+  if (active) append(active);
+  for (const entry of entries) {
+    if (entry.id !== activeId) append(entry);
+  }
+  if (envKey.trim() && !byKey.has(envKey.trim())) {
+    append({ id: 'env-build', label: 'Kunci build (ENV)', key: envKey.trim() });
+  }
+  geminiRuntimePool = [...byKey.values()];
+};
+
+const getGeminiRuntimePool = () => geminiRuntimePool;
+
+const markGeminiKeyRateLimited = (apiKey: string, ms = GEMINI_RATE_LIMIT_COOLDOWN_MS) => {
+  const key = (apiKey || '').trim();
+  if (!key) return;
+  geminiKeyCooldownUntil.set(key, Math.max(geminiKeyCooldownUntil.get(key) ?? 0, Date.now() + ms));
+};
+
+const geminiCooldownRemainingMs = () => {
+  const pool = getGeminiRuntimePool();
+  if (!pool.length) return 0;
   const now = Date.now();
-  const wasActive = geminiCooldownUntil > now;
-  if (!wasActive) {
+  const remainders = pool.map((entry) => Math.max(0, (geminiKeyCooldownUntil.get(entry.key) ?? 0) - now));
+  // Bila masih ada key yang tidak cooldown, belum perlu jeda global.
+  if (remainders.some((value) => value === 0)) {
+    if (geminiCooldownWasActive) {
+      geminiCooldownLogged = false;
+      geminiCooldownToastShown = false;
+      geminiCooldownWasActive = false;
+    }
+    return 0;
+  }
+  const remaining = Math.min(...remainders);
+  if (remaining > 0 && !geminiCooldownWasActive) {
+    geminiCooldownWasActive = true;
+  }
+  if (remaining > 0 && !geminiCooldownLogged) {
+    geminiCooldownLogged = true;
+    appendDiagnosticLog({
+      level: 'warning',
+      module: 'AI / Gemini',
+      action: 'Guard kuota Gemini',
+      message: 'Semua Gemini API Key sedang dibatasi (HTTP 429).',
+      detail: 'Permintaan AI dijeda ' + Math.ceil(remaining / 1000) + ' detik; sistem beralih otomatis bila key cadangan tersedia, rekaman & transkrip live tetap berjalan.'
+    });
+  }
+  if (remaining <= 0 && geminiCooldownWasActive) {
     geminiCooldownLogged = false;
     geminiCooldownToastShown = false;
+    geminiCooldownWasActive = false;
   }
-  geminiCooldownUntil = Math.max(geminiCooldownUntil, now + ms);
-  // Satu siklus cooldown hanya menghasilkan satu catatan log peringatan.
-  if (wasActive || geminiCooldownLogged) return;
-  geminiCooldownLogged = true;
-  appendDiagnosticLog({
-    level: 'warning',
-    module: 'AI / Gemini',
-    action: 'Guard kuota Gemini',
-    message: 'Cooldown Gemini diaktifkan setelah HTTP 429.',
-    detail: 'Semua permintaan AI dijeda ' + Math.ceil(ms / 1000) + ' detik; rekaman & transkrip live tetap berjalan.'
-  });
+  return remaining;
 };
 
 const extractGeminiText = (result: unknown, modelName: string): string => {
@@ -1067,9 +1116,8 @@ const requestGeminiModel = async (
     const errorBody = await readGeminiErrorBody(response);
     lastError = new GeminiHttpError(response.status, `Gemini ${modelName} HTTP ${response.status}: ${errorBody}`);
     if (response.status === 429) {
-      // 429 hanya dicatat sekali per siklus cooldown (di startGeminiCooldown).
-      startGeminiCooldown();
-      console.warn(`[ABBA] Gemini ${modelName} kena HTTP 429; permintaan AI dijeda sementara.`);
+      // 429 dicatat saat rotasi key di callGeminiV1Beta; hindari log berulang di sini.
+      console.warn(`[ABBA] Gemini ${modelName} kena HTTP 429; mencoba key cadangan bila tersedia.`);
     } else {
       console.error(`[ABBA] Gemini ${modelName} gagal (HTTP ${response.status}):`, errorBody);
       appendDiagnosticLog({
@@ -1086,53 +1134,95 @@ const requestGeminiModel = async (
 };
 
 const callGeminiV1Beta = async (
-  apiKey: string,
+  preferredKey: string,
   parts: any[],
   options: GeminiCallOptions = {}
 ): Promise<string> => {
-  if (!apiKey) throw new GeminiKeyMissingError();
-  // Selama cooldown 429, permintaan otomatis/manual tidak boleh menyentuh API.
-  // Tidak ada log berulang di sini; status cooldown tampil ringkas di UI.
-  const cooldownRemaining = geminiCooldownRemainingMs();
-  if (cooldownRemaining > 0) {
-    throw new GeminiCooldownError(cooldownRemaining);
+  const pool = getGeminiRuntimePool();
+  const orderedPool = preferredKey
+    ? [
+        ...pool.filter((entry) => entry.key === preferredKey.trim()),
+        ...pool.filter((entry) => entry.key !== preferredKey.trim())
+      ]
+    : pool;
+  const candidates = orderedPool.length
+    ? orderedPool
+    : preferredKey
+      ? [{ id: 'preferred', label: 'API Key', key: preferredKey.trim() }]
+      : [];
+  if (!candidates.length) throw new GeminiKeyMissingError();
+
+  // Bila semua key sedang cooldown, hentikan otomatis tanpa menyentuh API.
+  const globalCooldown = geminiCooldownRemainingMs();
+  if (globalCooldown > 0 && candidates.every((entry) => (geminiKeyCooldownUntil.get(entry.key) ?? 0) > Date.now())) {
+    throw new GeminiCooldownError(globalCooldown);
   }
+
   const body = {
     contents: [{ role: 'user', parts }],
     ...(options.json ? { generationConfig: { responseMimeType: 'application/json' } } : {})
   };
-
   const chain = [GEMINI_TRANSCRIBE_MODEL, ...GEMINI_FALLBACK_MODELS]
     .filter((name) => !GEMINI_UNSUPPORTED_MODEL_PATTERN.test(name));
-  const failures: string[] = [];
-  for (const modelName of chain) {
-    throwIfAborted(options.signal);
-    // Model yang sudah terbukti tidak tersedia untuk kunci ini langsung dilewati.
-    if (geminiUnavailableModels.has(modelName)) continue;
-    try {
-      options.onStatus?.('Memproses dengan ' + modelName + '...');
-      return await requestGeminiModel(apiKey, modelName, body, options.onStatus, options.signal);
-    } catch (error) {
-      if (isAbortError(error)) throw createAbortError();
-      const message = error instanceof Error ? error.message : String(error);
-      const status = error instanceof GeminiHttpError ? error.status : 0;
-      const keyRejected = status === 401 || status === 403
-        || /api key not valid|api_key_invalid|permission_denied|unauthenticated|API key expired/i.test(message);
-      if (keyRejected) throw error;
-      if (status === 429) {
-        // Cooldown sudah diaktifkan & dicatat sekali oleh requestGeminiModel.
-        throw error;
+  const allFailures: string[] = [];
+  let lastRateLimitError: Error | null = null;
+
+  for (const keyEntry of candidates) {
+    const key = (keyEntry.key || '').trim();
+    if (!key) continue;
+    if ((geminiKeyCooldownUntil.get(key) ?? 0) > Date.now()) continue;
+
+    const failures: string[] = [];
+    let rateLimited = false;
+    let keyRejected = false;
+    for (const modelName of chain) {
+      throwIfAborted(options.signal);
+      if (geminiUnavailableModels.has(modelName)) continue;
+      try {
+        options.onStatus?.('Memproses dengan ' + modelName + '...');
+        return await requestGeminiModel(key, modelName, body, options.onStatus, options.signal);
+      } catch (error) {
+        if (isAbortError(error)) throw createAbortError();
+        const message = error instanceof Error ? error.message : String(error);
+        const status = error instanceof GeminiHttpError ? error.status : 0;
+        const rejected = status === 401 || status === 403
+          || /api key not valid|api_key_invalid|permission_denied|unauthenticated|API key expired/i.test(message);
+        if (rejected) {
+          keyRejected = true;
+          break;
+        }
+        if (status === 429 || error instanceof GeminiCooldownError) {
+          markGeminiKeyRateLimited(key);
+          rateLimited = true;
+          lastRateLimitError = error instanceof Error ? error : new GeminiHttpError(429, message);
+          break;
+        }
+        if (status === 404 || /not found|not supported|does not exist|unknown model/i.test(message)) {
+          geminiUnavailableModels.add(modelName);
+          console.warn(`[ABBA] Model ${modelName} tidak tersedia; dilewati pada panggilan berikutnya.`);
+          continue;
+        }
+        console.error(`[ABBA] Model ${modelName} gagal (status ${status}):`, message);
+        failures.push(modelName + ': ' + message);
       }
-      if (status === 404 || /not found|not supported|does not exist|unknown model/i.test(message)) {
-        geminiUnavailableModels.add(modelName);
-        console.warn(`[ABBA] Model ${modelName} tidak tersedia; dilewati pada panggilan berikutnya.`);
-        continue;
-      }
-      console.error(`[ABBA] Model ${modelName} gagal (status ${status}):`, message);
-      failures.push(modelName + ': ' + message);
     }
+
+    if (rateLimited) {
+      // Coba key cadangan berikutnya (jika ada) sebelum menyerah.
+      continue;
+    }
+    if (keyRejected) {
+      continue;
+    }
+    allFailures.push(...failures);
   }
-  const summary = failures.join(' | ') || 'Tidak ada model yang tersedia.';
+
+  const cooldownRemaining = geminiCooldownRemainingMs();
+  if (cooldownRemaining > 0) {
+    throw new GeminiCooldownError(cooldownRemaining);
+  }
+  if (lastRateLimitError) throw lastRateLimitError;
+  const summary = allFailures.join(' | ') || 'Tidak ada model yang tersedia.';
   appendDiagnosticLog({
     level: 'error',
     module: 'AI / Gemini',
@@ -2664,8 +2754,11 @@ export default function App() {
   const [newDesc, setNewDesc] = useState('');
   const [createLoading, setCreateLoading] = useState(false);
 
-  const [geminiApiKey, setGeminiApiKey] = useState('');
+  const [geminiKeys, setGeminiKeys] = useState<GeminiKeyEntry[]>([]);
+  const [geminiActiveId, setGeminiActiveId] = useState('');
   const [apiKeyDraft, setApiKeyDraft] = useState('');
+  const [apiKeyLabelDraft, setApiKeyLabelDraft] = useState('');
+  const [testingGeminiKeyId, setTestingGeminiKeyId] = useState<string | null>(null);
   const [newTokenCode, setNewTokenCode] = useState('');
   const [newTokenDuration, setNewTokenDuration] = useState<'never' | '7' | '30'>('never');
   const [generatedToken, setGeneratedToken] = useState('');
@@ -3093,14 +3186,6 @@ export default function App() {
   const aiCooldownSeconds = clockNow >= 0 ? Math.ceil(geminiCooldownRemainingMs() / 1000) : 0;
   const syncRetrySeconds = clockNow >= 0 ? Math.ceil(getSyncRetryDelayMs() / 1000) : 0;
 
-  const updateMeeting = useCallback((meetingId: string, patch: Partial<Meeting>) => {
-    const nowIso = new Date().toISOString();
-    setMeetings((previous) => previous.map((meeting) =>
-      meeting.id === meetingId
-        ? { ...meeting, ...patch, updatedAt: patch.updatedAt ?? nowIso }
-        : meeting));
-  }, []);
-
   // Tulis snapshot metadata + transkrip ke localStorage secara sinkron agar
   // segmen terbaru langsung aman meski tab ditutup atau koneksi putus.
   const persistMeetingsSnapshotNow = useCallback((next: Meeting[]) => {
@@ -3115,6 +3200,16 @@ export default function App() {
       console.warn('Snapshot rapat gagal disimpan segera:', error);
     }
   }, [auth]);
+
+  const updateMeeting = useCallback((meetingId: string, patch: Partial<Meeting>) => {
+    const nowIso = new Date().toISOString();
+    const next = meetingsRef.current.map((meeting) =>
+      meeting.id === meetingId
+        ? { ...meeting, ...patch, updatedAt: patch.updatedAt ?? nowIso }
+        : meeting);
+    setMeetings(next);
+    persistMeetingsSnapshotNow(next);
+  }, [persistMeetingsSnapshotNow]);
 
   useEffect(() => {
     localStorage.setItem(LANGUAGE_STORAGE, language);
@@ -3389,7 +3484,19 @@ export default function App() {
           if (Array.isArray(parsed)) {
             parsed.forEach((item) => {
               const meeting = normalizeStoredMeeting(item);
-              if (meeting && !byId.has(meeting.id)) byId.set(meeting.id, meeting);
+              if (!meeting) return;
+              const existing = byId.get(meeting.id);
+              // Snapshot lokal yang lebih baru menang agar teks rapat panjang tidak hilang.
+              if (!existing || meetingTimestamp(meeting) >= meetingTimestamp(existing)) {
+                byId.set(meeting.id, existing
+                  ? {
+                      ...existing,
+                      ...meeting,
+                      audio_file_name: meeting.audio_file_name ?? existing.audio_file_name,
+                      audio_mime_type: meeting.audio_mime_type ?? existing.audio_mime_type
+                    }
+                  : meeting);
+              }
             });
           }
         } catch (error) {
@@ -3489,16 +3596,27 @@ export default function App() {
 
   useEffect(() => {
     if (!auth) {
-      setGeminiApiKey('');
+      setGeminiKeys([]);
+      setGeminiActiveId('');
       setApiKeyDraft('');
+      setApiKeyLabelDraft('');
       return;
     }
-    const stored = localStorage.getItem(getApiKeyStorageKey(auth))
-      ?? localStorage.getItem(LEGACY_GEMINI_API_KEY_STORAGE)
-      ?? ENV_GEMINI_API_KEY;
-    setGeminiApiKey(stored.trim());
+    const loaded = loadGeminiKeys(
+      getSessionNamespace(auth),
+      localStorage.getItem(getApiKeyStorageKey(auth)) ?? localStorage.getItem(LEGACY_GEMINI_API_KEY_STORAGE) ?? ''
+    );
+    setGeminiKeys(loaded.entries);
+    setGeminiActiveId(loaded.activeId);
     setApiKeyDraft('');
+    setApiKeyLabelDraft('');
   }, [auth]);
+
+  useEffect(() => {
+    if (!auth) return;
+    saveGeminiKeys(getSessionNamespace(auth), geminiKeys, geminiActiveId);
+    configureGeminiRuntimePool(geminiKeys, geminiActiveId, ENV_GEMINI_API_KEY);
+  }, [auth, geminiKeys, geminiActiveId]);
 
   useEffect(() => {
     if (!auth) return;
@@ -3508,8 +3626,8 @@ export default function App() {
       for (const meeting of meetingsRef.current) {
         try {
           const namespace = getSessionNamespace(auth);
-          const blob = await getMeetingAudio(namespace, meeting.id)
-            ?? await loadRecordingArchive(namespace, meeting.id);
+          const blob = await loadRecordingArchive(namespace, meeting.id)
+            ?? await getMeetingAudio(namespace, meeting.id);
           if (blob) sizes[meeting.id] = blob.size;
         } catch (error) {
           console.error('Ukuran audio sesi tidak dapat dibaca:', error);
@@ -3570,8 +3688,8 @@ export default function App() {
           ? activeAudioBlobRef.current.blob
           : null;
         const blob = memoryBlob
-          ?? await getMeetingAudio(namespace, selectedMeetingId)
-          ?? await loadRecordingArchive(namespace, selectedMeetingId);
+          ?? await loadRecordingArchive(namespace, selectedMeetingId)
+          ?? await getMeetingAudio(namespace, selectedMeetingId);
         if (!active || !blob || blob.size === 0) return;
         objectUrl = URL.createObjectURL(blob);
         setAudioUrl(objectUrl);
@@ -3897,26 +4015,64 @@ export default function App() {
     }
   };
 
-  const saveGeminiApiKey = () => {
+  const addGeminiApiKey = () => {
     if (!auth) return;
     const key = apiKeyDraft.trim();
     if (!key) {
-      pushToast(t('keyPlaceholderEmpty'), 'warning');
+      pushToast('Tempel Gemini API Key terlebih dahulu.', 'warning');
       return;
     }
-    localStorage.setItem(getApiKeyStorageKey(auth), key);
-    setGeminiApiKey(key);
+    if (geminiKeys.some((entry) => entry.key === key)) {
+      pushToast('API Key ini sudah ada di daftar.', 'info');
+      return;
+    }
+    const entry: GeminiKeyEntry = {
+      id: crypto.randomUUID(),
+      label: apiKeyLabelDraft.trim() || ('API Key ' + (geminiKeys.length + 1)),
+      key,
+      createdAt: Date.now(),
+      lastTestStatus: 'untested'
+    };
+    setGeminiKeys((previous) => [...previous, entry]);
+    setGeminiActiveId(entry.id);
     setApiKeyDraft('');
-    pushToast(t('keyActive'), 'success');
+    setApiKeyLabelDraft('');
+    pushToast('API Key ditambahkan dan dipilih sebagai aktif.', 'success');
   };
 
-  const removeGeminiApiKey = () => {
-    if (!auth) return;
-    localStorage.removeItem(getApiKeyStorageKey(auth));
-    localStorage.removeItem(LEGACY_GEMINI_API_KEY_STORAGE);
-    setGeminiApiKey(ENV_GEMINI_API_KEY);
-    setApiKeyDraft('');
-    pushToast(ENV_GEMINI_API_KEY ? t('keyActive') : t('keyInactive'), 'info');
+  const removeGeminiApiKey = (id: string) => {
+    setGeminiKeys((previous) => previous.filter((entry) => entry.id !== id));
+    if (geminiActiveId === id) {
+      const remaining = geminiKeys.filter((entry) => entry.id !== id);
+      setGeminiActiveId(remaining.length ? remaining[0].id : '');
+    }
+    pushToast('API Key dihapus dari perangkat ini.', 'info');
+  };
+
+  const setActiveGeminiKey = (id: string) => {
+    setGeminiActiveId(id);
+    pushToast('API Key aktif diperbarui.', 'success');
+  };
+
+  const testGeminiApiKeyEntry = async (id: string) => {
+    const entry = id === 'env'
+      ? { key: ENV_GEMINI_API_KEY, label: 'Kunci build (ENV)' }
+      : geminiKeys.find((item) => item.id === id);
+    if (!entry?.key) {
+      pushToast('API Key tidak tersedia.', 'warning');
+      return;
+    }
+    setTestingGeminiKeyId(id);
+    const result = await testGeminiApiKey(entry.key);
+    if (id !== 'env') {
+      setGeminiKeys((previous) => previous.map((item) =>
+        item.id === id
+          ? { ...item, lastTestedAt: Date.now(), lastTestStatus: result.status, lastTestMessage: result.message }
+          : item));
+    }
+    if (result.status === 'quota') markGeminiKeyRateLimited(entry.key);
+    setTestingGeminiKeyId(null);
+    pushToast(result.message, result.status === 'ok' ? 'success' : 'warning');
   };
 
   const openCreateMeetingModal = () => {
@@ -3996,9 +4152,9 @@ export default function App() {
 
   // Urutan kunci Gemini: Pengaturan lokal -> state -> env build.
   const getGeminiKey = useCallback((): string => {
-    const stored = auth ? (localStorage.getItem(getApiKeyStorageKey(auth)) ?? '').trim() : '';
-    return stored || geminiApiKey.trim() || ENV_GEMINI_API_KEY;
-  }, [auth, geminiApiKey]);
+    const pool = getGeminiRuntimePool();
+    return pool.length ? pool[0].key : (ENV_GEMINI_API_KEY || '');
+  }, []);
 
   const ensureGeminiKey = useCallback((action: string): string | null => {
     const key = getGeminiKey();
@@ -5974,8 +6130,8 @@ export default function App() {
       const blob = (activeAudioBlobRef.current?.meetingId === meeting.id
         ? activeAudioBlobRef.current.blob
         : null)
-        ?? await getMeetingAudio(namespace, meeting.id)
-        ?? await loadRecordingArchive(namespace, meeting.id);
+        ?? await loadRecordingArchive(namespace, meeting.id)
+        ?? await getMeetingAudio(namespace, meeting.id);
       if (!blob) throw new Error(t('storageNoAudio'));
       // Rekaman lama (m4a/webm) dikonversi ke MP3 saat ekspor; bila encoder
       // tidak tersedia, file asli tetap diekspor dengan ekstensi yang aman.
@@ -7789,27 +7945,70 @@ export default function App() {
                     </section>
                     <section className="settings-section">
                       <div className="settings-section-heading">
-                        <label className="api-key-label" htmlFor="gemini-api-key">{t('geminiKey')}</label>
-                        <span className={`settings-key-status ${geminiApiKey ? 'is-active' : ''}`}>
-                          <i /> {geminiApiKey ? t('keyActive') : t('keyInactive')}
+                        <label className="api-key-label">Gemini API Key (daftar)</label>
+                        <span className={`settings-key-status ${getGeminiRuntimePool().length ? 'is-active' : ''}`}>
+                          <i /> {getGeminiRuntimePool().length ? 'Aktif' : 'Belum ada'}
                         </span>
                       </div>
-                      <input
-                        id="gemini-api-key"
-                        className="modal-input"
-                        type="password"
-                        autoComplete="new-password"
-                        placeholder={geminiApiKey ? t('keyPlaceholderSet') : t('keyPlaceholderEmpty')}
-                        value={apiKeyDraft}
-                        onChange={(event) => setApiKeyDraft(event.target.value)}
-                      />
-                      <p className="settings-help">{t('keyHelp')}</p>
-                      <div className="settings-inline-actions">
-                        {geminiApiKey && (
-                          <button type="button" className="btn-key-remove" onClick={removeGeminiApiKey}>{t('removeKey')}</button>
-                        )}
-                        <button type="button" className="btn-modal-save" onClick={saveGeminiApiKey}>{t('saveKey')}</button>
+                      <p className="settings-help">Tambah beberapa key. Key aktif dipakai lebih dulu; bila kena HTTP 429, sistem beralih otomatis ke key cadangan.</p>
+                      <div className="gemini-key-add-row">
+                        <input
+                          className="modal-input"
+                          type="text"
+                          placeholder="Label (opsional)"
+                          value={apiKeyLabelDraft}
+                          onChange={(event) => setApiKeyLabelDraft(event.target.value)}
+                        />
+                        <input
+                          className="modal-input"
+                          type="password"
+                          autoComplete="new-password"
+                          placeholder="Tempel Gemini API Key"
+                          value={apiKeyDraft}
+                          onChange={(event) => setApiKeyDraft(event.target.value)}
+                        />
+                        <button type="button" className="btn-modal-save" onClick={addGeminiApiKey}>Tambah Key</button>
                       </div>
+                      <div className="gemini-key-list">
+                        {geminiKeys.map((entry) => {
+                          const cooldown = Math.max(0, (geminiKeyCooldownUntil.get(entry.key) ?? 0) - Date.now());
+                          return (
+                            <div key={entry.id} className={`gemini-key-item ${entry.id === geminiActiveId ? 'is-active' : ''}`}>
+                              <div className="gemini-key-meta">
+                                <strong>{entry.label}</strong>
+                                <span>{maskGeminiKey(entry.key)} · {entry.lastTestStatus === 'ok' ? 'uji OK' : entry.lastTestStatus === 'quota' ? 'kuota habis' : entry.lastTestStatus === 'invalid' ? 'ditolak' : 'belum diuji'}</span>
+                                {entry.lastTestMessage && <small>{entry.lastTestMessage}</small>}
+                                {cooldown > 0 && <small>Cooldown {Math.ceil(cooldown / 1000)} dtk</small>}
+                              </div>
+                              <div className="gemini-key-actions">
+                                <button type="button" onClick={() => setActiveGeminiKey(entry.id)} disabled={entry.id === geminiActiveId}>Pakai</button>
+                                <button type="button" onClick={() => void testGeminiApiKeyEntry(entry.id)} disabled={testingGeminiKeyId === entry.id}>
+                                  {testingGeminiKeyId === entry.id ? 'Menguji...' : 'Uji'}
+                                </button>
+                                <button type="button" onClick={() => removeGeminiApiKey(entry.id)}>Hapus</button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                        {ENV_GEMINI_API_KEY && (
+                          <div className={`gemini-key-item ${!geminiActiveId ? 'is-active' : ''}`}>
+                            <div className="gemini-key-meta">
+                              <strong>Kunci build (ENV)</strong>
+                              <span>{maskGeminiKey(ENV_GEMINI_API_KEY)}</span>
+                            </div>
+                            <div className="gemini-key-actions">
+                              <button type="button" onClick={() => setGeminiActiveId('')} disabled={!geminiActiveId}>Pakai</button>
+                              <button type="button" onClick={() => void testGeminiApiKeyEntry('env')} disabled={testingGeminiKeyId === 'env'}>
+                                {testingGeminiKeyId === 'env' ? 'Menguji...' : 'Uji'}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                        {!geminiKeys.length && !ENV_GEMINI_API_KEY && (
+                          <p className="settings-help">Belum ada API Key. Tempel key lalu klik Tambah Key.</p>
+                        )}
+                      </div>
+                      <p className="settings-help">Status cooldown: {aiCooldownSeconds > 0 ? 'Semua key dibatasi ' + aiCooldownSeconds + ' dtk' : 'Tidak ada cooldown'}</p>
                     </section>
                   </div>
                 )}

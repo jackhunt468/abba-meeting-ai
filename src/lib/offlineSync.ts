@@ -256,13 +256,17 @@ const readQueue = (): OfflineSyncEntry[] => {
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter((entry): entry is OfflineSyncEntry => Boolean(
+    const valid = parsed.filter((entry): entry is OfflineSyncEntry => Boolean(
       entry
       && typeof entry === 'object'
       && typeof (entry as OfflineSyncEntry).meetingId === 'string'
       && typeof (entry as OfflineSyncEntry).namespace === 'string'
       && ((entry as OfflineSyncEntry).action === 'upsert' || (entry as OfflineSyncEntry).action === 'delete')
     ));
+    // Cegah duplikat item sync queue untuk rapat yang sama: simpan entry terakhir.
+    const byMeeting = new Map<string, OfflineSyncEntry>();
+    for (const entry of valid) byMeeting.set(entry.namespace + ':' + entry.meetingId, entry);
+    return [...byMeeting.values()];
   } catch (error) {
     console.warn('Antrean sinkronisasi offline tidak dapat dibaca:', error);
     return [];
