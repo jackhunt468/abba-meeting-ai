@@ -2708,62 +2708,6 @@ const deleteStoredAudio = async (namespace: string, meetingId: string): Promise<
   }
 };
 
-interface PanelHelpProps {
-  title: string;
-  summary: string;
-  steps: string[];
-  tip?: string;
-}
-
-// Tombol ? di header panel: membuka kartu tutorial singkat yang bisa ditutup
-// lewat tombol ×, klik di luar kartu, atau tombol Escape. Saat tertutup hanya
-// menyisakan ikon kecil sehingga tidak menambah keramaian visual.
-const PanelHelp = ({ title, summary, steps, tip }: PanelHelpProps) => {
-  const [open, setOpen] = useState(false);
-  const wrapperRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    if (!open) return undefined;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false);
-    };
-    const onPointerDown = (event: PointerEvent) => {
-      if (wrapperRef.current && !wrapperRef.current.contains(event.target as Node)) setOpen(false);
-    };
-    document.addEventListener('keydown', onKeyDown);
-    document.addEventListener('pointerdown', onPointerDown);
-    return () => {
-      document.removeEventListener('keydown', onKeyDown);
-      document.removeEventListener('pointerdown', onPointerDown);
-    };
-  }, [open]);
-  return (
-    <div className="panel-help" ref={wrapperRef}>
-      <button
-        type="button"
-        className="panel-help-trigger"
-        aria-label={'Tutorial ' + title}
-        aria-expanded={open}
-        title={'Tutorial: ' + title}
-        onClick={(event) => { event.stopPropagation(); setOpen((value) => !value); }}
-      >
-        ?
-      </button>
-      {open && (
-        <div className="panel-help-card" role="dialog" aria-label={'Tutorial ' + title}>
-          <div className="panel-help-head">
-            <strong>{title}</strong>
-            <button type="button" className="panel-help-close" onClick={() => setOpen(false)} aria-label="Tutup tutorial">×</button>
-          </div>
-          <p className="panel-help-summary">{summary}</p>
-          <ol className="panel-help-steps">
-            {steps.map((step, index) => <li key={index}>{step}</li>)}
-          </ol>
-          {tip && <p className="panel-help-tip"><strong>Tips:</strong> {tip}</p>}
-        </div>
-      )}
-    </div>
-  );
-};
 
 export default function App() {
   const [registry, setRegistry] = useState<TokenRecord[]>([]);
@@ -6490,14 +6434,6 @@ export default function App() {
                         <p>{t('transcriptSub')}</p>
                       </div>
                       <span className="transcript-verification">{t('viewerOnlyRead')}</span>
-                      <PanelHelp
-                        title="Transkrip Viewer"
-                        summary="Menampilkan transkrip rapat lengkap dalam mode baca saja."
-                        steps={[
-                          'Gulir daftar untuk membaca transkrip dari awal ke akhir.',
-                          'Gunakan kode Viewer untuk membuka rapat tanpa hak ubah.'
-                        ]}
-                      />
                     </div>
                   </div>
                   <div className="transcript-review-list">
@@ -6929,16 +6865,6 @@ export default function App() {
                       <span className={`live-dot ${isRecording ? 'is-active' : ''}`} />
                       <h4>{t('recorder')}</h4>
                     </div>
-                    <PanelHelp
-                      title="Panel Rekaman"
-                      summary="Merekam rapat sebagai MP3 lokal dan menyimpan transkrip live."
-                      steps={[
-                        'Aktifkan Simpan Lokal bila memakai folder di Windows.',
-                        'Tekan Rekam; rekaman dipecah otomatis tiap 15 menit agar memori ringan.',
-                        'Tekan Stop untuk menyimpan MP3, transkrip, dan catatan ke perangkat.'
-                      ]}
-                      tip="Saat internet atau kuota AI terputus, rekaman dan transkrip tetap tersimpan lokal lalu disinkronkan nanti."
-                    />
                     <button
                       type="button"
                       className={'local-save-badge-btn ' + (localSaveReady ? 'is-ready' : 'is-pending') + guideTargetClass('meeting-save')}
@@ -7093,16 +7019,6 @@ export default function App() {
                           : (language === 'id' ? 'MP3 / M4A / PDF / DOCX siap diimpor' : 'MP3 / M4A / PDF / DOCX ready to import')}
                       </span>
                     </div>
-                    <PanelHelp
-                      title="Panel Impor Materi & Audio"
-                      summary="Mentranskrip file audio serta membaca catatan atau materi rapat yang diunggah."
-                      steps={[
-                        'Pilih atau seret file audio, PDF, DOCX, XLSX, TXT, gambar, atau materi lain.',
-                        'File ganda otomatis dilewati; progres tiap file tampil di antrean.',
-                        'Klik Proses untuk transkripsi; bila kena kuota AI, antrean dijeda dan bisa dilanjutkan tanpa mengulang dari awal.'
-                      ]}
-                      tip="Segmen yang sudah berhasil disimpan ke lokal meski proses berikutnya gagal atau dibatalkan."
-                    />
                     <button
                       type="button"
                       className="upload-material-toggle"
@@ -7250,17 +7166,7 @@ export default function App() {
                       <span className={`transcript-verification ${ambiguousSegments.length ? 'has-ambiguity' : segments.length ? '' : 'is-pending'}`}>
                         {segments.length ? t('verifyTranscript') : t('pendingTranscript')}
                       </span>
-                      <PanelHelp
-                        title="Panel Transkrip"
-                        summary="Menampilkan, mengoreksi, dan melengkapi transkrip rapat dari audio."
-                        steps={[
-                          'Mode Review untuk membaca segmen; Mode Edit untuk mengubah teks bebas lalu simpan saat fokus pindah.',
-                          'Klik label waktu/pembicara untuk memberi nama pembicara; tandai momen penting dengan ⭐.',
-                          'Gunakan Lengkapi dari Audio atau Sync Audio Akurat untuk membuat transkrip AI dari rekaman.'
-                        ]}
-                        tip="Transkrip panjang ditampilkan bertahap 250 segmen; klik Muat segmen sebelumnya untuk melihat bagian awal."
-                      />
-                    </div>
+                      </div>
                     <div className="transcript-actions">
                       <div className="transcript-mode-toggle">
                         <button
@@ -7338,15 +7244,6 @@ export default function App() {
                           ⭐ Panel Momen
                           <span className="moments-count">{highlightedSegments.length}</span>
                         </span>
-                        <PanelHelp
-                          title="Panel Momen"
-                          summary="Kumpulan segmen yang ditandai ⭐ sebagai momen penting rapat."
-                          steps={[
-                            'Klik momen untuk melompat ke segmen tersebut di transkrip.',
-                            'Momen penting ikut diprioritaskan saat Sintesis Intel dan Ekspor PDF.'
-                          ]}
-                          tip="Tandai momen saat rapat berlangsung lewat tombol Tandai Momen di dock bawah."
-                        />
                         <button
                           type="button"
                           className="moments-panel-toggle"
@@ -7533,16 +7430,6 @@ export default function App() {
                           : 'Belum ada ringkasan eksekutif'}
                       </span>
                     </div>
-                    <PanelHelp
-                      title="Intelligence Brief"
-                      summary="Menyusun ringkasan eksekutif, poin pembahasan, dan tindak lanjut dari transkrip."
-                      steps={[
-                        'Pilih gaya ringkasan (eksekutif, detail, atau fokus tugas).',
-                        'Klik Sintesis Intel untuk membuat ringkasan, poin, dan daftar tugas.',
-                        'Klik tugas untuk menandai selesai; bagikan lewat Teks/WhatsApp atau bagikan Mode Viewer.'
-                      ]}
-                      tip="Ringkasan dan transkrip tersimpan lokal lebih dulu, jadi aman saat cloud atau kuota AI sedang gangguan."
-                    />
                     <button
                       type="button"
                       className="compact-toggle"
@@ -7649,15 +7536,6 @@ export default function App() {
 
                 <section id="compact-viewer-panel" className={'ws-viewer-card' + guideTargetClass('meeting-brief') + (isCompactCollapsed('viewer') ? ' compact-collapsed' : '')} aria-label={t('viewerCardTitle')}>
                   <span className="ws-viewer-card-label">{t('viewerCardTitle')}</span>
-                  <PanelHelp
-                    title="Mode Viewer"
-                    summary="Kode khusus agar peserta dapat membaca rapat tanpa mengubah data."
-                    steps={[
-                      'Klik Buat Kode Viewer bila kode belum ada.',
-                      'Salin kode dan bagikan ke peserta.',
-                      'Peserta memasukkan kode di halaman Mode Viewer untuk membaca saja.'
-                    ]}
-                  />
                   <div className="compact-head-row">
                     <span className="compact-summary">
                       {selectedMeeting.viewer_code
@@ -7702,15 +7580,6 @@ export default function App() {
                 <section id="compact-recent-panel" className={'ws-recent-panel' + (isCompactCollapsed('recent') ? ' compact-collapsed' : '')} aria-label={t('recentMeetings')}>
                   <div className="ws-recent-head">
                     <h4>🗂️ {t('recentMeetings')}</h4>
-                    <PanelHelp
-                      title="Riwayat Rapat Terkini"
-                      summary="Daftar cepat rapat lain yang tersimpan di perangkat ini."
-                      steps={[
-                        'Klik kartu rapat untuk membuka detailnya.',
-                        'Klik Daftar Rapat untuk kembali ke halaman utama berisi semua rapat.'
-                      ]}
-                      tip="Data rapat tetap tersedia offline karena disimpan lokal di perangkat."
-                    />
                     <span className="compact-summary">
                       {sortMeetingsDesc(meetings).filter((meeting) => meeting.id !== selectedMeeting.id).length} {language === 'id' ? 'riwayat lain' : 'other meetings'}
                     </span>
@@ -7771,17 +7640,7 @@ export default function App() {
               <div>
                 <div className="dash-title-row">
                   <h1 className="dash-title">{t('meetingList')}</h1>
-                  <PanelHelp
-                    title="Daftar Rapat"
-                    summary="Tempat membuat rapat baru dan membuka arsip rapat yang tersimpan lokal."
-                    steps={[
-                      'Klik Inisiasi Sesi Baru untuk membuat ruang rapat.',
-                      'Gunakan kolom cari untuk mencari judul, transkrip, ringkasan, atau tugas.',
-                      'Klik kartu rapat untuk membuka rekaman, transkrip, dan Intelligence Brief.'
-                    ]}
-                    tip="Rapat tersimpan lebih dulu di perangkat; Cloud Sync berjalan otomatis saat online."
-                  />
-                </div>
+                  </div>
                 <p className="dash-subtitle">{t('meetingArchive')}</p>
               </div>
 
