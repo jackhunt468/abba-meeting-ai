@@ -346,7 +346,16 @@ let flushing = false;
  * terkonfigurasi, atau sedang berjalan hanya mengembalikan sisa antrean.
  */
 export const flushSyncQueue = async (): Promise<number> => {
-  if (!isSupabaseConfigured) return getSyncQueueLength();
+  if (!isSupabaseConfigured) {
+    // Cloud Sync nonaktif: jangan kirim antrean lama ke host yang tidak aktif.
+    // Bersihkan antrean sync (metadata saja) agar badge/error lama hilang;
+    // data rapat tetap tersimpan lokal.
+    const stale = readQueue();
+    resetSyncBackoff();
+    if (stale.length > 0) writeQueue([]);
+    writeSyncError(null);
+    return 0;
+  }
   if (typeof navigator !== 'undefined' && !navigator.onLine) return getSyncQueueLength();
   if (flushing) return getSyncQueueLength();
   if (Date.now() < retryNotBefore) return getSyncQueueLength();

@@ -3243,6 +3243,9 @@ export default function App() {
       setSyncErrorDetail(getSyncErrorDetail());
     };
     updateSyncCount();
+    // Bersihkan antrean cloud lama dengan aman saat Cloud Sync nonaktif,
+    // tanpa menghapus data rapat lokal.
+    void flushSyncQueue().then(updateSyncCount);
     const handleOnline = () => {
       pushToast('Koneksi pulih — mengirim antrean sinkronisasi ke Supabase...', 'info');
       resetSyncBackoff();
