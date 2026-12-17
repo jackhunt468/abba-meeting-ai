@@ -986,21 +986,22 @@ const isRetryableGeminiStatus = (status: number) =>
 const GEMINI_RATE_LIMIT_COOLDOWN_MS = 45_000;
 const GEMINI_HIGH_DEMAND_COOLDOWN_MS = 10_000;
 const GEMINI_HIGH_DEMAND_BACKOFF_MS = 1_500;
-// Track last log time per model+key combo for 503 deduplication.
-let geminiHighDemandLastLogByKey = new Map<string, number>();
-const GEMINI_503_DEDUP_MS = 3 * 60_000; // 3 menit minimal per model+key
-const logGeminiHighDemandOnce = (modelName: string, key: string) => {
-  const combo = modelName + '|' + key;
+// Global deduplication for 503 high-demand warnings: only one warning per 3-minute window.
+const GEMINI_503_DEDUP_MS = 3 * 60_000; // 3 menit global
+let geminiHighDemandLastLogTime = 0;
+let geminiHighDemandAttemptCount = 0;
+const logGeminiHighDemandOnce = () => {
   const now = Date.now();
-  const last = geminiHighDemandLastLogByKey.get(combo) ?? 0;
-  if (now - last < GEMINI_503_DEDUP_MS) return;
-  geminiHighDemandLastLogByKey.set(combo, now);
+  if (now - geminiHighDemandLastLogTime < GEMINI_503_DEDUP_MS) return;
+  geminiHighDemandLastLogTime = now;
+  geminiHighDemandAttemptCount += 1;
+  const attemptInfo = geminiHighDemandAttemptCount > 1 ? ` (percobaan ke-${geminiHighDemandAttemptCount} dalam jendela 3 menit)` : '';
   console.warn('[ABBA] Gemini high demand (HTTP 503); mencoba key/model lain...');
   appendDiagnosticLog({
     level: 'warning',
     module: 'AI / Gemini',
     action: 'High demand (HTTP 503)',
-    message: 'Gemini sedang high demand; mencoba key/model alternatif.',
+    message: 'Gemini sedang high demand; mencoba key/model alternatif.' + attemptInfo,
     detail: 'Permintaan AI dijeda 3 menit; sistem beralih otomatis bila key/model cadangan tersedia, rekaman & transkrip live tetap berjalan.'
   });
 };
@@ -1225,7 +1226,7 @@ const callGeminiV1Beta = async (
         }
         if (status === 503 || /high demand|overloaded|service unavailable|temporarily unavailable/i.test(message)) {
           highDemandCount += 1;
-          logGeminiHighDemandOnce(modelName, key);
+          logGeminiHighDemandOnce();
           failures.push(modelName + ': high demand (HTTP 503)');
           await wait(GEMINI_HIGH_DEMAND_BACKOFF_MS);
           continue;
