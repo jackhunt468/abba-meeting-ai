@@ -986,18 +986,22 @@ const isRetryableGeminiStatus = (status: number) =>
 const GEMINI_RATE_LIMIT_COOLDOWN_MS = 45_000;
 const GEMINI_HIGH_DEMAND_COOLDOWN_MS = 10_000;
 const GEMINI_HIGH_DEMAND_BACKOFF_MS = 1_500;
-let geminiHighDemandLoggedUntil = 0;
-const logGeminiHighDemandOnce = () => {
+// Track last log time per model+key combo for 503 deduplication.
+let geminiHighDemandLastLogByKey = new Map<string, number>();
+const GEMINI_503_DEDUP_MS = 3 * 60_000; // 3 menit minimal per model+key
+const logGeminiHighDemandOnce = (modelName: string, key: string) => {
+  const combo = modelName + '|' + key;
   const now = Date.now();
-  if (now < geminiHighDemandLoggedUntil) return;
-  geminiHighDemandLoggedUntil = now + 30_000;
+  const last = geminiHighDemandLastLogByKey.get(combo) ?? 0;
+  if (now - last < GEMINI_503_DEDUP_MS) return;
+  geminiHighDemandLastLogByKey.set(combo, now);
   console.warn('[ABBA] Gemini high demand (HTTP 503); mencoba key/model lain...');
   appendDiagnosticLog({
     level: 'warning',
     module: 'AI / Gemini',
     action: 'High demand (HTTP 503)',
     message: 'Gemini sedang high demand; mencoba key/model alternatif.',
-    detail: 'Permintaan AI dijeda singkat; sistem beralih otomatis bila key/model cadangan tersedia, rekaman & transkrip live tetap berjalan.'
+    detail: 'Permintaan AI dijeda 3 menit; sistem beralih otomatis bila key/model cadangan tersedia, rekaman & transkrip live tetap berjalan.'
   });
 };
 const geminiKeyCooldownUntil = new Map<string, number>();
@@ -1221,7 +1225,7 @@ const callGeminiV1Beta = async (
         }
         if (status === 503 || /high demand|overloaded|service unavailable|temporarily unavailable/i.test(message)) {
           highDemandCount += 1;
-          logGeminiHighDemandOnce();
+          logGeminiHighDemandOnce(modelName, key);
           failures.push(modelName + ': high demand (HTTP 503)');
           await wait(GEMINI_HIGH_DEMAND_BACKOFF_MS);
           continue;
