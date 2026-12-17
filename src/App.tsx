@@ -992,18 +992,27 @@ let geminiHighDemandLastLogTime = 0;
 let geminiHighDemandAttemptCount = 0;
 const logGeminiHighDemandOnce = () => {
   const now = Date.now();
-  if (now - geminiHighDemandLastLogTime < GEMINI_503_DEDUP_MS) return;
-  geminiHighDemandLastLogTime = now;
+  // Hitung setiap percobaan 503 untuk tracking.
   geminiHighDemandAttemptCount += 1;
-  const attemptInfo = geminiHighDemandAttemptCount > 1 ? ` (percobaan ke-${geminiHighDemandAttemptCount} dalam jendela 3 menit)` : '';
-  console.warn('[ABBA] Gemini high demand (HTTP 503); mencoba key/model lain...');
-  appendDiagnosticLog({
-    level: 'warning',
-    module: 'AI / Gemini',
-    action: 'High demand (HTTP 503)',
-    message: 'Gemini sedang high demand; mencoba key/model alternatif.' + attemptInfo,
-    detail: 'Permintaan AI dijeda 3 menit; sistem beralih otomatis bila key/model cadangan tersedia, rekaman & transkrip live tetap berjalan.'
-  });
+
+  // Jika pertama kali atau sudah >= 180 detik sejak log terakhir, mulai jendela baru.
+  if (geminiHighDemandLastLogTime === 0 || (now - geminiHighDemandLastLogTime) >= GEMINI_503_DEDUP_MS) {
+    const suppressedCount = geminiHighDemandAttemptCount - 1;
+    geminiHighDemandLastLogTime = now;
+    geminiHighDemandAttemptCount = 1; // reset counter untuk jendela baru
+    const attemptInfo = suppressedCount > 0 ? ` (${suppressedCount} percobaan tertahan)` : '';
+    console.warn('[ABBA] Gemini high demand (HTTP 503); mencoba key/model lain...');
+    appendDiagnosticLog({
+      level: 'warning',
+      module: 'AI / Gemini',
+      action: 'High demand (HTTP 503)',
+      message: 'Gemini sedang high demand; mencoba key/model alternatif.' + attemptInfo,
+      detail: 'Permintaan AI dijeda 3 menit; sistem beralih otomatis bila key/model cadangan tersedia, rekaman & transkrip live tetap berjalan.'
+    });
+    return;
+  }
+
+  // Dalam jendela 3 menit: tahan log baru (counter sudah di-increment di atas).
 };
 const geminiKeyCooldownUntil = new Map<string, number>();
 let geminiCooldownLogged = false;
