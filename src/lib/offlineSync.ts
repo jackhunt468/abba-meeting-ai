@@ -1,4 +1,4 @@
-import { getSupabaseClient, isSupabaseConfigured } from './supabase';
+import { describeSupabaseConfig, getSupabaseClient, isSupabaseConfigured } from './supabase';
 
 export const OFFLINE_SYNC_QUEUE_STORAGE = 'abba_offline_sync_queue';
 export const OFFLINE_SYNC_ERROR_STORAGE = 'abba_offline_sync_error';
@@ -8,6 +8,30 @@ export const SYNC_ERROR_EVENT = 'abba-sync-error';
 const MAX_QUEUE_ENTRIES = 200;
 const MAX_SYNC_ATTEMPTS = 3;
 const MEETINGS_TABLE = 'meetings';
+// Backoff untuk kegagalan jaringan (mis. TypeError: Failed to fetch) supaya
+// antrean tidak menembak Supabase berulang kali dengan jeda terlalu rapat.
+const NETWORK_BACKOFF_BASE_MS = 30_000;
+const NETWORK_BACKOFF_MAX_MS = 300_000;
+let networkFailureCount = 0;
+let retryNotBefore = 0;
+let reportedNetworkMessage = '';
+
+const isNetworkSyncError = (message: string): boolean =>
+  /failed to fetch|networkerror|network request failed|load failed|fetch failed|econnrefused|enotfound|err_internet_disconnected|socket hang up/i.test(message);
+
+const browserNetworkState = (): string => {
+  if (typeof navigator === 'undefined' || typeof navigator.onLine !== 'boolean') return 'tidak diketahui';
+  return navigator.onLine ? 'online' : 'offline';
+};
+
+export const getSyncRetryDelayMs = (): number => Math.max(0, retryNotBefore - Date.now());
+
+/** Izinkan percobaan segera (mis. saat koneksi online kembali atau coba ulang manual). */
+export const resetSyncBackoff = () => {
+  networkFailureCount = 0;
+  retryNotBefore = 0;
+  reportedNetworkMessage = '';
+};
 
 /**
  * Kolom yang benar-benar ada pada tabel `public.meetings` (lihat
@@ -132,6 +156,7 @@ const isPermanentSyncError = (message: string): boolean =>
 
 /** Reset hitungan percobaan seluruh antrean (tombol Coba Lagi di Panel Log). */
 export const retrySyncQueue = () => {
+  resetSyncBackoff();
   const reset = readQueue().map((entry) => ({ ...entry, attempts: 0 }));
   writeQueue(reset);
   return reset.length;
@@ -139,6 +164,7 @@ export const retrySyncQueue = () => {
 
 /** Buang seluruh antrean yang gagal (tombol Bersihkan Antrean di Panel Log). */
 export const clearSyncQueue = (reason = 'dibersihkan pengguna dari Panel Log Error') => {
+  resetSyncBackoff();
   const removed = readQueue().length;
   writeQueue([]);
   writeSyncError(removed > 0 ? { message: reason, at: Date.now(), dropped: removed } : null);
@@ -313,12 +339,14 @@ export const flushSyncQueue = async (): Promise<number> => {
   if (!isSupabaseConfigured) return getSyncQueueLength();
   if (typeof navigator !== 'undefined' && !navigator.onLine) return getSyncQueueLength();
   if (flushing) return getSyncQueueLength();
+  if (Date.now() < retryNotBefore) return getSyncQueueLength();
   flushing = true;
   try {
     const queue = readQueue();
     if (!queue.length) return 0;
     const remaining: OfflineSyncEntry[] = [];
     let droppedCount = readSyncError()?.dropped ?? 0;
+    let networkFailureMessage: string | null = null;
     for (let index = 0; index < queue.length; index += 1) {
       const entry = queue[index];
       const client = getSupabaseClient(entry.namespace);
@@ -383,8 +411,15 @@ export const flushSyncQueue = async (): Promise<number> => {
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        const attempts = entry.attempts + 1;
         const operation = entry.action === 'delete' ? 'delete' : 'upsert';
+        // Gangguan jaringan bukan error permanen: jangan buang data antrean dan
+        // jangan menambah hitungan percobaan; cukup beri jeda backoff.
+        if (isNetworkSyncError(message)) {
+          if (!networkFailureMessage) networkFailureMessage = message;
+          remaining.push(entry);
+          continue;
+        }
+        const attempts = entry.attempts + 1;
         const permanent = isPermanentSyncError(message);
         if (permanent || attempts >= MAX_SYNC_ATTEMPTS) {
           droppedCount += 1;
@@ -415,8 +450,51 @@ export const flushSyncQueue = async (): Promise<number> => {
       }
     }
     writeQueue(remaining);
-    // Bersihkan error lama bila seluruh antrean sudah terkirim.
-    if (!remaining.length) writeSyncError(null);
+    if (networkFailureMessage) {
+      networkFailureCount += 1;
+      const delay = Math.min(
+        NETWORK_BACKOFF_MAX_MS,
+        NETWORK_BACKOFF_BASE_MS * Math.pow(2, Math.min(networkFailureCount - 1, 4))
+      );
+      retryNotBefore = Date.now() + delay;
+      const retrySeconds = Math.ceil(delay / 1000);
+      const first = remaining[0];
+      const detail = networkFailureMessage
+        + ' · ' + describeSupabaseConfig()
+        + ' · browser: ' + browserNetworkState()
+        + ' · antrean tetap aman di perangkat, coba ulang otomatis dalam ' + retrySeconds + ' dtk';
+      if (reportedNetworkMessage !== networkFailureMessage) {
+        reportedNetworkMessage = networkFailureMessage;
+        reportSyncFailure({
+          detail,
+          table: MEETINGS_TABLE,
+          operation: first?.action === 'delete' ? 'delete' : 'upsert',
+          meetingId: first?.meetingId ?? '-',
+          attempts: first?.attempts ?? 0,
+          dropped: false,
+          at: Date.now()
+        });
+      } else {
+        // Pesan sama: perbarui detail tersimpan tanpa menambah log berulang.
+        writeSyncError({
+          message: detail,
+          table: MEETINGS_TABLE,
+          operation: first?.action === 'delete' ? 'delete' : 'upsert',
+          attempts: first?.attempts ?? 0,
+          meetingId: first?.meetingId ?? '-',
+          at: Date.now(),
+          dropped: droppedCount
+        });
+      }
+      console.warn('Sinkronisasi Supabase dijeda sementara (jaringan):', detail);
+    } else {
+      // Tidak ada kegagalan jaringan pada putaran ini: reset backoff.
+      networkFailureCount = 0;
+      retryNotBefore = 0;
+      reportedNetworkMessage = '';
+      // Bersihkan error lama bila seluruh antrean sudah terkirim.
+      if (!remaining.length) writeSyncError(null);
+    }
     return remaining.length;
   } finally {
     flushing = false;

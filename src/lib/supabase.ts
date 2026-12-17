@@ -18,6 +18,22 @@ export const isSupabaseConfigured = Boolean(
   supabaseUrl && supabasePublishableKey && /^https?:\/\//i.test(supabaseUrl)
 );
 
+/** Ringkasan konfigurasi Supabase tanpa membocorkan kunci, untuk diagnostik. */
+export const describeSupabaseConfig = (): string => {
+  const envUrl = (env.VITE_SUPABASE_URL ?? '').trim();
+  const envKey = (env.VITE_SUPABASE_PUBLISHABLE_KEY ?? env.VITE_SUPABASE_ANON_KEY ?? '').trim();
+  const urlValid = /^https?:\/\//i.test(supabaseUrl);
+  let host = supabaseUrl;
+  if (urlValid) {
+    try { host = new URL(supabaseUrl).host; } catch { host = supabaseUrl; }
+  }
+  const urlState = !urlValid
+    ? 'tidak valid'
+    : envUrl ? 'terkonfigurasi (env, host=' + host + ')' : 'terkonfigurasi (fallback, host=' + host + ')';
+  const keyState = envKey ? 'tersedia (env)' : supabasePublishableKey ? 'tersedia (fallback)' : 'tidak ada';
+  return 'URL Supabase: ' + urlState + ' · anon key: ' + keyState;
+};
+
 const clients = new Map<string, SupabaseClient>();
 
 /**

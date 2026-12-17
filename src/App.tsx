@@ -14,6 +14,8 @@ import {
   getSyncQueueLength,
   getSyncErrorDetail,
   retrySyncQueue,
+  resetSyncBackoff,
+  getSyncRetryDelayMs,
   clearSyncQueue,
   clearSyncError,
   SYNC_QUEUE_EVENT,
@@ -23,7 +25,7 @@ import {
 
 // Penanda versi/build singkat (disuntikkan vite.config.ts saat build).
 const APP_BUILD_VERSION: string = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev';
-import { supabase, isSupabaseConfigured, getSupabaseClient } from './lib/supabase';
+import { supabase, isSupabaseConfigured, getSupabaseClient, describeSupabaseConfig } from './lib/supabase';
 import { Mp3Encoder } from '@breezystack/lamejs';
 
 interface ActionItem {
@@ -896,6 +898,24 @@ const describeDiagnosticError = (error: unknown): string => {
   return String(error ?? 'tanpa detail');
 };
 
+// Error Supabase berbentuk objek PostgrestError (bukan Error), jadi ambil field
+// message/code/status secara eksplisit untuk diagnostik Cloud Sync.
+const describeCloudError = (error: unknown): string => {
+  if (error instanceof Error) return error.name + ': ' + error.message;
+  if (error && typeof error === 'object') {
+    const record = error as Record<string, unknown>;
+    const parts = [
+      typeof record.message === 'string' ? record.message : '',
+      typeof record.code === 'string' && record.code ? 'code=' + record.code : '',
+      (typeof record.status === 'number' || typeof record.statusCode === 'number')
+        ? 'HTTP ' + String(record.status ?? record.statusCode) : ''
+    ].filter(Boolean);
+    if (parts.length) return parts.join(' · ');
+    try { return JSON.stringify(record).slice(0, 300); } catch { return 'error objek'; }
+  }
+  return String(error ?? 'tanpa detail');
+};
+
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
 interface GeminiCallOptions {
@@ -931,11 +951,22 @@ const isRetryableGeminiStatus = (status: number) =>
 // (transkrip, kalibrasi, sintesis, live caption) menunggu selama ini.
 const GEMINI_RATE_LIMIT_COOLDOWN_MS = 45_000;
 let geminiCooldownUntil = 0;
+let geminiCooldownLogged = false;
+let geminiCooldownToastShown = false;
 
 const geminiCooldownRemainingMs = () => Math.max(0, geminiCooldownUntil - Date.now());
 
 const startGeminiCooldown = (ms = GEMINI_RATE_LIMIT_COOLDOWN_MS) => {
-  geminiCooldownUntil = Math.max(geminiCooldownUntil, Date.now() + ms);
+  const now = Date.now();
+  const wasActive = geminiCooldownUntil > now;
+  if (!wasActive) {
+    geminiCooldownLogged = false;
+    geminiCooldownToastShown = false;
+  }
+  geminiCooldownUntil = Math.max(geminiCooldownUntil, now + ms);
+  // Satu siklus cooldown hanya menghasilkan satu catatan log peringatan.
+  if (wasActive || geminiCooldownLogged) return;
+  geminiCooldownLogged = true;
   appendDiagnosticLog({
     level: 'warning',
     module: 'AI / Gemini',
@@ -1002,17 +1033,20 @@ const requestGeminiModel = async (
     if (response.ok) return extractGeminiText(await response.json(), modelName);
     const errorBody = await readGeminiErrorBody(response);
     lastError = new GeminiHttpError(response.status, `Gemini ${modelName} HTTP ${response.status}: ${errorBody}`);
-    console.error(`[ABBA] Gemini ${modelName} gagal (HTTP ${response.status}):`, errorBody);
-    appendDiagnosticLog({
-      level: response.status === 429 ? 'warning' : 'error',
-      module: 'AI / Gemini',
-      action: 'Panggilan Gemini (' + modelName + ')',
-      message: response.status === 429
-        ? 'Gemini menolak permintaan karena batas kuota (HTTP 429).'
-        : 'Permintaan Gemini gagal (HTTP ' + response.status + ').',
-      detail: 'HTTP ' + response.status + ' · ' + humanizeGeminiErrorBody(errorBody)
-    });
-    if (response.status === 429) startGeminiCooldown();
+    if (response.status === 429) {
+      // 429 hanya dicatat sekali per siklus cooldown (di startGeminiCooldown).
+      startGeminiCooldown();
+      console.warn(`[ABBA] Gemini ${modelName} kena HTTP 429; permintaan AI dijeda sementara.`);
+    } else {
+      console.error(`[ABBA] Gemini ${modelName} gagal (HTTP ${response.status}):`, errorBody);
+      appendDiagnosticLog({
+        level: 'error',
+        module: 'AI / Gemini',
+        action: 'Panggilan Gemini (' + modelName + ')',
+        message: 'Permintaan Gemini gagal (HTTP ' + response.status + ').',
+        detail: 'HTTP ' + response.status + ' · ' + humanizeGeminiErrorBody(errorBody)
+      });
+    }
     if (!isRetryableGeminiStatus(response.status)) break;
   }
   throw lastError;
@@ -1025,16 +1059,9 @@ const callGeminiV1Beta = async (
 ): Promise<string> => {
   if (!apiKey) throw new GeminiKeyMissingError();
   // Selama cooldown 429, permintaan otomatis/manual tidak boleh menyentuh API.
+  // Tidak ada log berulang di sini; status cooldown tampil ringkas di UI.
   const cooldownRemaining = geminiCooldownRemainingMs();
   if (cooldownRemaining > 0) {
-    console.warn(`[ABBA] Panggilan Gemini dilewati: cooldown 429 masih ${Math.ceil(cooldownRemaining / 1000)} detik.`);
-    appendDiagnosticLog({
-      level: 'info',
-      module: 'AI / Gemini',
-      action: 'Guard cooldown',
-      message: 'Panggilan Gemini dilewati karena cooldown 429 masih berjalan.',
-      detail: 'Sisa cooldown: ' + Math.ceil(cooldownRemaining / 1000) + ' detik.'
-    });
     throw new GeminiCooldownError(cooldownRemaining);
   }
   const body = {
@@ -1060,7 +1087,7 @@ const callGeminiV1Beta = async (
         || /api key not valid|api_key_invalid|permission_denied|unauthenticated|API key expired/i.test(message);
       if (keyRejected) throw error;
       if (status === 429) {
-        startGeminiCooldown();
+        // Cooldown sudah diaktifkan & dicatat sekali oleh requestGeminiModel.
         throw error;
       }
       if (status === 404 || /not found|not supported|does not exist|unknown model/i.test(message)) {
@@ -2818,6 +2845,8 @@ export default function App() {
     };
   }, []);
 
+  const initialSyncErrorLoggedRef = useRef(false);
+
   // Setiap kegagalan sinkronisasi dari lib offlineSync dicatat ke Panel Log
   // Error (modul "Cloud Sync") dengan error asli: tabel, operasi, meeting,
   // percobaan, status/code Supabase, dan keterangan dibuang/dicoba lagi.
@@ -2847,9 +2876,10 @@ export default function App() {
   }, []);
 
   // Status error antrean tersimpan (mis. setelah aplikasi dimuat ulang)
-  // juga dicatat sekali di Panel Log.
+  // dicatat SEKALI saat aplikasi mulai, bukan setiap kali detail berubah.
   useEffect(() => {
-    if (!syncErrorDetail) return;
+    if (initialSyncErrorLoggedRef.current || !syncErrorDetail) return;
+    initialSyncErrorLoggedRef.current = true;
     appendDiagnosticLog({
       level: 'error',
       module: 'Cloud Sync',
@@ -2893,6 +2923,9 @@ export default function App() {
   const activeMasterCount = registry.filter((record) => record.role === 'MASTER' && record.active).length;
   const ambiguousSegments = segments.filter((segment) => segment.isAmbiguous);
   const backupReminder = lastBackupAt !== null && Date.now() - lastBackupAt > 7 * 24 * 60 * 60 * 1000;
+  // clockNow berdetak tiap detik sehingga hitungan cooldown & backoff ikut segar.
+  const aiCooldownSeconds = clockNow >= 0 ? Math.ceil(geminiCooldownRemainingMs() / 1000) : 0;
+  const syncRetrySeconds = clockNow >= 0 ? Math.ceil(getSyncRetryDelayMs() / 1000) : 0;
 
   const updateMeeting = useCallback((meetingId: string, patch: Partial<Meeting>) => {
     const nowIso = new Date().toISOString();
@@ -2936,6 +2969,7 @@ export default function App() {
     updateSyncCount();
     const handleOnline = () => {
       pushToast('Koneksi pulih — mengirim antrean sinkronisasi ke Supabase...', 'info');
+      resetSyncBackoff();
       void flushSyncQueue().then(updateSyncCount);
     };
     window.addEventListener(SYNC_QUEUE_EVENT, updateSyncCount);
@@ -3116,7 +3150,16 @@ export default function App() {
           const client = getSupabaseClient(space);
           if (client) {
             const { data, error } = await client.from('meetings').select('*').eq('namespace', space).order('meeting_date', { ascending: false });
-            if (!error && Array.isArray(data)) {
+            if (error) {
+              appendDiagnosticLog({
+                level: 'warning',
+                module: 'Cloud Sync',
+                action: 'Sinkronisasi meetings · select',
+                message: 'Gagal memuat riwayat rapat dari Supabase saat mulai.',
+                detail: describeCloudError(error) + ' · ' + describeSupabaseConfig()
+                  + ' · browser: ' + (navigator.onLine ? 'online' : 'offline')
+              });
+            } else if (Array.isArray(data)) {
               for (const row of data as any[]) {
                 const meeting = normalizeStoredMeeting({
                   id: row.id,
@@ -3148,6 +3191,14 @@ export default function App() {
           }
         } catch (cloudError) {
           console.warn('Sinkronisasi cloud gagal:', cloudError);
+          appendDiagnosticLog({
+            level: 'warning',
+            module: 'Cloud Sync',
+            action: 'Sinkronisasi meetings · select',
+            message: 'Gagal memuat riwayat rapat dari Supabase saat mulai.',
+            detail: describeCloudError(cloudError) + ' · ' + describeSupabaseConfig()
+              + ' · browser: ' + (navigator.onLine ? 'online' : 'offline')
+          });
         }
       }
       const snapshot = localStorage.getItem(snapshotKey) ?? localStorage.getItem(MEETINGS_STORAGE_V1);
@@ -3762,19 +3813,11 @@ export default function App() {
       setShowSettingsModal(true);
       return;
     }
-    // Cooldown 429 bukan kegagalan baru: tampilkan sekali sebagai peringatan,
-    // lalu diamkan seluruh banner lain selama jendela cooldown.
+    // Cooldown 429 bukan kegagalan baru: cukup satu toast per siklus cooldown,
+    // tanpa menambah log berulang di Panel Log Error (status tampil di UI).
     if (error instanceof GeminiCooldownError) {
-      appendDiagnosticLog({
-        level: 'warning',
-        module: 'AI / Gemini',
-        action: context,
-        message: 'Permintaan AI dijeda karena cooldown HTTP 429.',
-        detail: describeDiagnosticError(error)
-      });
-      const now = Date.now();
-      if (lastAiErrorRef.current.message === 'cooldown') return;
-      lastAiErrorRef.current = { message: 'cooldown', at: now };
+      if (geminiCooldownToastShown) return;
+      geminiCooldownToastShown = true;
       pushToast(describeGeminiError(error), 'warning');
       return;
     }
@@ -4511,14 +4554,15 @@ export default function App() {
     liveFallbackActiveRef.current = true;
     setLiveSpeechNotice('Live Caption memakai Gemini (potongan 10 detik).');
     while (liveFallbackActiveRef.current && recordingMeetingIdRef.current === meetingId) {
-      // Saat cooldown 429, tunggu tanpa memanggil API; transkrip live AI pulih sendiri.
+      // Saat cooldown 429, tunggu sampai cooldown berakhir tanpa memanggil API
+      // dan tanpa memperbarui status berulang setiap beberapa detik.
       const cooldownRemaining = geminiCooldownRemainingMs();
       if (cooldownRemaining > 0) {
-        setLiveSpeechNotice('Kuota Gemini sementara tercapai. Transkrip live AI dilanjutkan dalam '
-          + Math.ceil(cooldownRemaining / 1000) + ' detik — rekaman tetap berjalan.');
-        await wait(Math.min(cooldownRemaining, 5000));
+        setLiveSpeechNotice('Kuota Gemini dibatasi — transkrip live AI dijeda sementara, rekaman tetap berjalan.');
+        await wait(cooldownRemaining);
         continue;
       }
+      setLiveSpeechNotice('Live Caption memakai Gemini (potongan 10 detik).');
       const startedAt = recordingElapsedSeconds();
       const chunk = await captureLiveChunk(stream, LIVE_FALLBACK_CHUNK_MS);
       if (!liveFallbackActiveRef.current) break;
@@ -4544,9 +4588,12 @@ export default function App() {
           meetingId
         );
       } catch (error) {
+        // 429 tidak menghentikan transkrip live dan tidak dicatat berulang:
+        // loop akan menunggu sisa cooldown di awal iterasi berikutnya.
+        if (error instanceof GeminiCooldownError || (error instanceof GeminiHttpError && error.status === 429)) {
+          continue;
+        }
         console.warn('[ABBA] Potongan transkrip live Gemini gagal:', error);
-        // 429 tidak menghentikan transkrip live: error cooldown ditangani di
-        // awal loop sehingga potongan berikutnya menunggu, bukan menembak API.
         if (error instanceof GeminiHttpError && (error.status === 401 || error.status === 403)) {
           liveFallbackActiveRef.current = false;
           break;
@@ -5005,6 +5052,9 @@ export default function App() {
         onStatus?.('Mengirim & mentranskrip ke Gemini (Bagian ' + (chunkIndex + 1) + '/' + totalChunks + ')...', completedProgress);
       } catch (error) {
         if (isAbortError(error)) throw createAbortError();
+        // Cooldown 429 aktif: hentikan proses, jangan ulangi panggilan untuk
+        // setiap bagian audio berikutnya (mencegah spam log & respons).
+        if (error instanceof GeminiCooldownError) throw error;
         console.error('[ABBA] Transkrip bagian ' + (chunkIndex + 1) + '/' + totalChunks + ' gagal:', error);
         failedChunks.push(chunkIndex + 1);
         if (error instanceof GeminiHttpError && (error.status === 401 || error.status === 403 || error.status === 429)) {
@@ -5519,7 +5569,10 @@ export default function App() {
         module: 'Cloud Sync',
         action: 'Sinkronisasi ' + 'meetings' + ' · select',
         message: 'Gagal memuat riwayat rapat dari Supabase.',
-        detail: 'Tabel meetings · operasi select · ' + describeDiagnosticError(error) + ' · versi ' + APP_BUILD_VERSION
+        detail: 'Tabel meetings · operasi select · ' + describeCloudError(error)
+          + ' · ' + describeSupabaseConfig()
+          + ' · browser: ' + (navigator.onLine ? 'online' : 'offline')
+          + ' · versi ' + APP_BUILD_VERSION
       });
       pushToast('Gagal sinkronisasi cloud.', 'error');
     }
@@ -6095,6 +6148,15 @@ export default function App() {
           </div>
         </div>
         <div className="nav-actions">
+          {aiCooldownSeconds > 0 && (
+            <span
+              className="ai-cooldown-badge"
+              role="status"
+              title="Gemini API dibatasi (HTTP 429). Permintaan AI dijeda sementara; rekaman dan data lokal tetap aman."
+            >
+              ⏸ AI Cooldown {aiCooldownSeconds}s
+            </span>
+          )}
           <span className={`network-status ${isOnline ? '' : 'is-offline'}`}>
             <i /> {isOnline ? t('networkOnline') : t('networkOffline')}
           </span>
@@ -6130,7 +6192,10 @@ export default function App() {
           </button>
           <span
             className={'sync-status-badge' + (syncQueueCount > 0 ? ' is-pending' : !isOnline ? ' is-offline' : '')}
-            title={syncQueueCount > 0 && syncErrorDetail ? 'Penyebab: ' + syncErrorDetail : 'Status sinkronisasi cloud'}
+            title={syncQueueCount > 0
+              ? (syncErrorDetail ? 'Penyebab: ' + syncErrorDetail : 'Status sinkronisasi cloud')
+                + (syncRetrySeconds > 0 ? ' · coba ulang otomatis dalam ' + syncRetrySeconds + ' dtk' : '')
+              : 'Status sinkronisasi cloud'}
           >
             {syncQueueCount > 0
               ? `⏳ Menunggu Sync (${syncQueueCount})`

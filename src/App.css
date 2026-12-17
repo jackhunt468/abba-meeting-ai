@@ -5444,6 +5444,19 @@
   border-color: rgba(248, 113, 113, 0.3);
 }
 
+.ai-cooldown-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 0.66rem;
+  font-weight: 600;
+  white-space: nowrap;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
 /* Tombol Tandai Momen di kontrol rekam */
 .mark-moment-button {
   display: inline-flex;
@@ -6126,6 +6139,7 @@
   .date-capsule,
   .latest-badge,
   .sync-status-badge,
+  .ai-cooldown-badge,
   .sync-queue-badge,
   .capture-add-button,
   .capture-process-button,
