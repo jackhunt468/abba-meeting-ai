@@ -831,6 +831,44 @@ class GeminiKeyMissingError extends Error {
   }
 }
 
+const AUDIO_INVALID_MESSAGE = 'Data audio tidak valid atau kosong sehingga tidak dapat diproses. Rekaman asli tetap tersimpan bila tersedia.';
+
+// Data audio kosong, rusak, atau gagal didekode sebelum dikonversi/dikirim.
+class AudioValidationError extends Error {
+  constructor(message = AUDIO_INVALID_MESSAGE) {
+    super(message);
+    this.name = 'AudioValidationError';
+  }
+}
+
+const GEMINI_INVALID_MEDIA_PATTERN = /Unable to process input|media data is empty|corrupted, or malformed|inline[_ ]?data|invalid media|file or media/i;
+
+// Deteksi HTTP 400 yang menandakan media/input tidak valid (bukan masalah API key).
+const isGeminiInvalidMediaText = (text: string): boolean => {
+  if (!text || /api[\s_-]?key/i.test(text)) return false;
+  if (GEMINI_INVALID_MEDIA_PATTERN.test(text)) return true;
+  return /INVALID_ARGUMENT/i.test(text) && /\b(media|audio|file|input)\b/i.test(text);
+};
+
+const isGeminiMediaInputError = (error: unknown): boolean =>
+  error instanceof GeminiHttpError && error.status === 400 && isGeminiInvalidMediaText(error.message);
+
+let geminiInvalidMediaLogAt = 0;
+const GEMINI_INVALID_MEDIA_LOG_DEDUP_MS = 60_000;
+const logGeminiInvalidMediaOnce = () => {
+  const now = Date.now();
+  if (now - geminiInvalidMediaLogAt < GEMINI_INVALID_MEDIA_LOG_DEDUP_MS) return;
+  geminiInvalidMediaLogAt = now;
+  console.warn('[ABBA] Gemini menolak media kosong/rusak (HTTP 400 INVALID_ARGUMENT); fallback dihentikan.');
+  appendDiagnosticLog({
+    level: 'warning',
+    module: 'AI / Gemini',
+    action: 'Input media tidak valid (HTTP 400)',
+    message: 'Gemini menolak media kosong atau rusak; permintaan tidak diulang ke model lain.',
+    detail: 'HTTP 400 · INVALID_ARGUMENT · data audio/media kosong, rusak, atau tidak valid.'
+  });
+};
+
 // Permintaan yang dilewati karena cooldown 429 masih berjalan. Error ini
 // dilempar tanpa menyentuh API sehingga tidak menambah hitungan rate limit.
 class GeminiCooldownError extends Error {
@@ -874,6 +912,12 @@ const humanizeGeminiErrorBody = (message: string): string => {
 
 const describeGeminiError = (error: unknown): string => {
   const message = error instanceof Error ? error.message : String(error ?? '');
+  if (error instanceof AudioValidationError) {
+    return error.message;
+  }
+  if (isGeminiMediaInputError(error)) {
+    return 'Data audio/media tidak valid atau kosong sehingga Gemini menolaknya (HTTP 400). Rekaman asli tetap tersimpan bila tersedia.';
+  }
   if (error instanceof GeminiCooldownError) {
     return 'Kuota Gemini sedang dibatasi (HTTP 429). Permintaan AI dijeda otomatis sekitar '
       + Math.ceil(error.remainingMs / 1000) + ' detik; rekaman audio & transkrip live tetap berjalan.';
@@ -1144,6 +1188,14 @@ const requestGeminiModel = async (
     }
     if (response.ok) return extractGeminiText(await response.json(), modelName);
     const errorBody = await readGeminiErrorBody(response);
+    if (response.status === 400 && isGeminiInvalidMediaText(errorBody)) {
+      lastError = new GeminiHttpError(
+        response.status,
+        `Gemini ${modelName} HTTP 400: input media kosong, rusak, atau tidak valid (INVALID_ARGUMENT).`
+      );
+      logGeminiInvalidMediaOnce();
+      break;
+    }
     lastError = new GeminiHttpError(response.status, `Gemini ${modelName} HTTP ${response.status}: ${errorBody}`);
     if (response.status === 429) {
       // 429 dicatat saat rotasi key di callGeminiV1Beta; hindari log berulang di sini.
@@ -1219,6 +1271,7 @@ const callGeminiV1Beta = async (
         return await requestGeminiModel(key, modelName, body, options.onStatus, options.signal);
       } catch (error) {
         if (isAbortError(error)) throw createAbortError();
+        if (isGeminiMediaInputError(error)) throw error;
         const message = error instanceof Error ? error.message : String(error);
         const status = error instanceof GeminiHttpError ? error.status : 0;
         const rejected = status === 401 || status === 403
@@ -1369,13 +1422,41 @@ const resolveGeminiAudioMimeType = (file: File): string => {
   return 'audio/aac';
 };
 
+// Validasi Blob audio sebelum decode/kirim ke Gemini: ukuran > 0, Blob valid,
+// dan MIME type audio. Melempar AudioValidationError dengan pesan jelas.
+const validateAudioBlob = (blob: Blob | null | undefined, label = 'audio'): void => {
+  if (!blob || typeof blob !== 'object' || typeof blob.size !== 'number' || typeof blob.slice !== 'function') {
+    throw new AudioValidationError('Data ' + label + ' tidak valid atau kosong. Rekaman asli tetap tersimpan bila tersedia.');
+  }
+  if (blob.size <= 0) {
+    throw new AudioValidationError('Data ' + label + ' kosong (0 byte) sehingga tidak dapat diproses. Rekaman asli tetap tersimpan bila tersedia.');
+  }
+  const mime = (blob.type || '').split(';')[0].trim().toLowerCase();
+  const extension = blob instanceof File ? getFileExtension(blob) : '';
+  const audioMime = mime.startsWith('audio/') || mime === 'application/ogg' || mime === 'video/webm';
+  if (audioMime) return;
+  const genericMime = !mime || mime === 'application/octet-stream';
+  if (genericMime && extension && AUDIO_EXTENSIONS.includes(extension)) return;
+  throw new AudioValidationError('MIME type ' + label + ' tidak dikenali sebagai audio ("' + (mime || 'kosong') + '"). Rekaman asli tetap tersimpan bila tersedia.');
+};
+
 // Dekode audio ke PCM. Safari/beberapa WebView menolak opsi sampleRate pada
 // AudioContext, jadi selalu ada fallback ke AudioContext biasa.
 const decodeAudioBlob = async (blob: Blob): Promise<AudioBuffer> => {
+  validateAudioBlob(blob);
   if (typeof AudioContext === 'undefined') {
     throw new Error('Browser ini tidak mendukung Web Audio API untuk membaca audio.');
   }
-  const data = await blob.arrayBuffer();
+  let data: ArrayBuffer;
+  try {
+    data = await blob.arrayBuffer();
+  } catch (error) {
+    throw new AudioValidationError('Data audio tidak valid atau kosong dan tidak dapat dibaca. '
+      + (error instanceof Error ? error.message : String(error)));
+  }
+  if (!data || data.byteLength <= 0) {
+    throw new AudioValidationError('Data audio kosong (0 byte) sehingga tidak dapat diproses. Rekaman asli tetap tersimpan bila tersedia.');
+  }
   let buffer: AudioBuffer | null = null;
   try {
     const preferred = new AudioContext({ sampleRate: AUDIO_SAMPLE_RATE });
@@ -1385,12 +1466,16 @@ const decodeAudioBlob = async (blob: Blob): Promise<AudioBuffer> => {
       void preferred.close().catch(() => undefined);
     }
   } catch (error) {
-    console.warn('[ABBA] Dekode 16 kHz gagal, memakai sample rate bawaan perangkat:', error);
+    console.warn('[ABBA] Dekode 16 kHz gagal, memakai sample rate bawaan perangkat:', error instanceof Error ? error.name : 'Error');
   }
   if (buffer) return buffer;
   const fallback = new AudioContext();
   try {
     return await fallback.decodeAudioData(data);
+  } catch (error) {
+    const reason = error instanceof Error ? (error.name || 'EncodingError') : 'EncodingError';
+    throw new AudioValidationError('Data audio rusak atau tidak dapat didekode (' + reason + '). '
+      + 'Transkripsi otomatis dihentikan; rekaman asli tetap tersimpan bila tersedia.');
   } finally {
     void fallback.close().catch(() => undefined);
   }
@@ -1809,9 +1894,27 @@ const pruneRecordingArchives = async (namespace: string, keepMeetingIds: string[
 
 // Konversi rekaman ke MP3 mono 32 kbps / 22.05 kHz (±240 KB per menit) memakai lamejs.
 // Resampling lewat OfflineAudioContext agar hasilnya konstan di semua perangkat.
+let lastMp3ConvertWarningAt = 0;
+const MP3_CONVERT_WARNING_DEDUP_MS = 60_000;
+const logMp3ConvertFailure = (error: unknown) => {
+  const now = Date.now();
+  if (now - lastMp3ConvertWarningAt < MP3_CONVERT_WARNING_DEDUP_MS) return;
+  lastMp3ConvertWarningAt = now;
+  const detail = firstLineSummary(describeDiagnosticError(error), 200);
+  console.warn('[ABBA] Konversi MP3 gagal; rekaman asli disimpan sebagai fallback:', detail);
+  appendDiagnosticLog({
+    level: 'warning',
+    module: 'Audio & Lokal',
+    action: 'Konversi audio ke MP3',
+    message: 'Konversi MP3 gagal; rekaman asli disimpan sebagai fallback.',
+    detail
+  });
+};
+
 const encodeBlobToMp3 = async (source: Blob): Promise<Blob> => {
+  validateAudioBlob(source);
   const buffer = await decodeAudioBlob(source);
-  if (!buffer.length) throw new Error('Audio rekaman kosong.');
+  if (!buffer.length) throw new AudioValidationError('Data audio kosong sehingga tidak dapat dikonversi ke MP3. Rekaman asli tetap tersimpan bila tersedia.');
   const OfflineContext = window.OfflineAudioContext
     || (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext }).webkitOfflineAudioContext;
   if (!OfflineContext) throw new Error('Browser ini tidak mendukung konversi MP3.');
@@ -4187,6 +4290,31 @@ export default function App() {
       setShowSettingsModal(true);
       return;
     }
+    // Gemini menolak media (HTTP 400): sudah dicatat 1x ringkas saat respons;
+    // cukup tampilkan peringatan tanpa menambah log ganda.
+    if (isGeminiMediaInputError(error)) {
+      const message = describeGeminiError(error);
+      const now = Date.now();
+      if (lastAiErrorRef.current.message === message && now - lastAiErrorRef.current.at < 60_000) return;
+      lastAiErrorRef.current = { message, at: now };
+      pushToast(message, 'warning');
+      return;
+    }
+    if (error instanceof AudioValidationError) {
+      const message = error.message;
+      appendDiagnosticLog({
+        level: 'warning',
+        module: 'Audio & Lokal',
+        action: context,
+        message,
+        detail: describeDiagnosticError(error)
+      });
+      const now = Date.now();
+      if (lastAiErrorRef.current.message === message && now - lastAiErrorRef.current.at < 60_000) return;
+      lastAiErrorRef.current = { message, at: now };
+      pushToast(message, 'warning');
+      return;
+    }
     // Cooldown 429 bukan kegagalan baru: cukup satu toast per siklus cooldown,
     // tanpa menambah log berulang di Panel Log Error (status tampil di UI).
     if (isGeminiRateLimitError(error)) {
@@ -4479,14 +4607,7 @@ export default function App() {
       const mp3 = await encodeBlobToMp3(rawBlob);
       if (mp3 && mp3.size >= 100) blob = mp3;
     } catch (error) {
-      console.error('[ABBA] Konversi MP3 gagal, rekaman asli tetap disimpan:', error);
-      appendDiagnosticLog({
-        level: 'warning',
-        module: 'Audio & Lokal',
-        action: 'Konversi audio ke MP3',
-        message: 'Konversi MP3 gagal; rekaman asli disimpan sebagai fallback.',
-        detail: describeDiagnosticError(error)
-      });
+      logMp3ConvertFailure(error);
       blob = rawBlob;
     }
     // Validasi ukuran: jika hasil transkode kosong/tidak valid, pakai Blob asli.
@@ -4646,7 +4767,13 @@ export default function App() {
       setTranscriptStatus('Transkrip otomatis selesai · ' + nextSegments.length + ' segmen');
       pushToast('Transkrip rekaman selesai (' + nextSegments.length + ' segmen). Lanjutkan dengan "Sintesis Intel".', 'success');
     } catch (error) {
-      setTranscriptStatus('');
+      if (error instanceof AudioValidationError) {
+        setTranscriptStatus('Transkripsi dilewati: data audio tidak valid atau kosong. Rekaman asli tetap tersimpan.');
+      } else if (isGeminiMediaInputError(error)) {
+        setTranscriptStatus('Transkripsi dilewati: Gemini menolak data audio (tidak valid/kosong). Rekaman asli tetap tersimpan.');
+      } else {
+        setTranscriptStatus('');
+      }
       reportAIError('Transkripsi otomatis rekaman', error);
     } finally {
       setIsSyncingAudio(false);
@@ -4985,8 +5112,9 @@ export default function App() {
         if (error instanceof GeminiCooldownError || (error instanceof GeminiHttpError && error.status === 429)) {
           continue;
         }
-        console.warn('[ABBA] Potongan transkrip live Gemini gagal:', error);
-        if (error instanceof GeminiHttpError && (error.status === 401 || error.status === 403)) {
+        console.warn('[ABBA] Potongan transkrip live Gemini gagal:', error instanceof Error ? error.name : 'Error');
+        if (isGeminiMediaInputError(error)
+          || (error instanceof GeminiHttpError && (error.status === 401 || error.status === 403 || error.status === 400))) {
           liveFallbackActiveRef.current = false;
           break;
         }
@@ -5274,6 +5402,12 @@ export default function App() {
     signal?: AbortSignal
   ): Promise<TranscriptSegment[]> => {
     throwIfAborted(signal);
+    if (!base64 || !base64.trim()) {
+      throw new AudioValidationError('Data audio kosong sehingga tidak dapat dikirim ke Gemini. Rekaman asli tetap tersimpan bila tersedia.');
+    }
+    if (!/^audio\//i.test((mimeType || '').split(';')[0].trim())) {
+      throw new AudioValidationError('MIME type audio tidak valid ("' + (mimeType || 'kosong') + '"). Rekaman asli tetap tersimpan bila tersedia.');
+    }
     const response = await callGeminiV1Beta(apiKey, [
       {
         text: 'Transkripsikan rekaman rapat berikut dalam bahasa aslinya. Balas hanya JSON: '
@@ -5317,6 +5451,7 @@ export default function App() {
     if (!apiKey) throw new GeminiKeyMissingError();
     throwIfAborted(signal);
     const inlineLimit = Math.min(LARGE_AUDIO_THRESHOLD, MAX_GEMINI_INLINE_FILE_SIZE);
+    validateAudioBlob(source, fileName);
     const sourceFile = source instanceof File ? source : new File([source], fileName, { type: source.type });
 
     // Fast path: berkas audio native Gemini (mis. MP3 hasil rekaman) yang muat
@@ -5355,39 +5490,19 @@ export default function App() {
       readingProgress = Math.min(15, readingProgress + 1);
       onStatus?.('Membaca & memvalidasi berkas audio...', readingProgress);
     }, 100);
-    let buffer: AudioBuffer | null = null;
+    let buffer: AudioBuffer;
     try {
       buffer = await decodeAudioBlob(source);
     } catch (error) {
-      console.warn('[ABBA] Audio tidak dapat didekode di browser, file asli akan dikirim:', fileName, error);
+      console.warn('[ABBA] Audio tidak dapat didekode di browser; transkripsi dihentikan:', fileName, error instanceof Error ? error.name : 'EncodingError');
+      if (error instanceof AudioValidationError) throw error;
+      throw new AudioValidationError('Data audio rusak atau tidak dapat didekode. Transkripsi otomatis dihentikan; rekaman asli tetap tersimpan bila tersedia.');
     } finally {
       window.clearInterval(readingTimer);
     }
     throwIfAborted(signal);
     onStatus?.('Membaca & memvalidasi berkas audio...', 15);
     await wait(50);
-
-    const sendOriginal = async () => {
-      if (source.size > MAX_GEMINI_INLINE_FILE_SIZE) {
-        throw new Error('Format ' + fileName + ' tidak dapat dikompres di browser dan ukurannya melebihi '
-          + formatFileSize(inlineLimit) + '. Potong rekaman atau ubah ke MP3/WAV lalu unggah ulang.');
-      }
-      onStatus?.('Format tidak dapat didekode, mengirim file asli ke Gemini...', 45);
-      const result = await transcribeInlineAudio(
-        apiKey,
-        await readBlobAsBase64(source, fileName),
-        resolveGeminiAudioMimeType(sourceFile),
-        0,
-        onStatus,
-        signal
-      );
-      onSegments?.(result);
-      onStatus?.('Menyimpan transkrip & sinkronisasi ke riwayat rapat...', 95);
-      await wait(50);
-      return result;
-    };
-
-    if (!buffer) return sendOriginal();
 
     const normalizedBytes = buffer.length * 2 + 44;
     if (normalizedBytes <= inlineLimit) {
@@ -5459,6 +5574,8 @@ export default function App() {
         // Cooldown 429 aktif: hentikan proses, jangan ulangi panggilan untuk
         // setiap bagian audio berikutnya (mencegah spam log & respons).
         if (error instanceof GeminiCooldownError) throw error;
+        // Media ditolak (HTTP 400 INVALID_ARGUMENT): hentikan seluruh bagian.
+        if (isGeminiMediaInputError(error)) throw error;
         console.error('[ABBA] Transkrip bagian ' + (chunkIndex + 1) + '/' + totalChunks + ' gagal:', error);
         failedChunks.push(chunkIndex + 1);
         if (error instanceof GeminiHttpError && (error.status === 401 || error.status === 403 || error.status === 429)) {
@@ -5533,7 +5650,13 @@ export default function App() {
       setTranscriptStatus('Transkrip sinkron · ' + nextSegments.length + ' segmen baru');
       pushToast(t('syncComplete') + ' (' + nextSegments.length + ' segmen).', 'success');
     } catch (error) {
-      setTranscriptStatus('');
+      if (error instanceof AudioValidationError) {
+        setTranscriptStatus('Transkripsi dilewati: data audio tidak valid atau kosong. Rekaman asli tetap tersimpan.');
+      } else if (isGeminiMediaInputError(error)) {
+        setTranscriptStatus('Transkripsi dilewati: Gemini menolak data audio (tidak valid/kosong). Rekaman asli tetap tersimpan.');
+      } else {
+        setTranscriptStatus('');
+      }
       reportAIError('Sinkronisasi audio', error);
     } finally {
       setIsSyncingAudio(false);
