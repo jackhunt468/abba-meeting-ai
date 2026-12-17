@@ -1,4 +1,4 @@
-import { describeSupabaseConfig, getSupabaseClient, isSupabaseConfigured } from './supabase';
+import { describeSupabaseConfig, getSupabaseClient, isSupabaseConfigured, supabaseHost } from './supabase';
 
 export const OFFLINE_SYNC_QUEUE_STORAGE = 'abba_offline_sync_queue';
 export const OFFLINE_SYNC_ERROR_STORAGE = 'abba_offline_sync_error';
@@ -22,6 +22,12 @@ const isNetworkSyncError = (message: string): boolean =>
 const browserNetworkState = (): string => {
   if (typeof navigator === 'undefined' || typeof navigator.onLine !== 'boolean') return 'tidak diketahui';
   return navigator.onLine ? 'online' : 'offline';
+};
+
+// Ringkas pesan error menjadi satu baris: buang stack trace / baris teknis panjang.
+const compactOneLine = (value: string, max = 240): string => {
+  const line = (value || '').split(/\r?\n/).find((part) => part.trim()) ?? '';
+  return line.trim().slice(0, max);
 };
 
 export const getSyncRetryDelayMs = (): number => Math.max(0, retryNotBefore - Date.now());
@@ -141,14 +147,14 @@ const describeSupabaseFailure = (context: string, error: unknown): string => {
     const message = typeof record.message === 'string' && record.message
       ? record.message
       : error instanceof Error ? error.message : '';
-    if (message) parts.push(message);
+    if (message) parts.push(compactOneLine(message));
     const hint = [record.details, record.hint].filter(
       (value): value is string => typeof value === 'string' && Boolean(value)
     );
-    if (hint.length) parts.push(hint.join(' · '));
+    if (hint.length) parts.push(compactOneLine(hint.join(' · ')));
     if (parts.length > 1) return parts.join(' · ');
   }
-  return context + ' · ' + (error instanceof Error ? error.message : String(error ?? 'tanpa detail'));
+  return context + ' · ' + compactOneLine(error instanceof Error ? error.message : String(error ?? 'tanpa detail'));
 };
 
 const isPermanentSyncError = (message: string): boolean =>
@@ -410,7 +416,7 @@ export const flushSyncQueue = async (): Promise<number> => {
           }
         }
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const message = compactOneLine(error instanceof Error ? error.message : String(error));
         const operation = entry.action === 'delete' ? 'delete' : 'upsert';
         // Gangguan jaringan bukan error permanen: jangan buang data antrean dan
         // jangan menambah hitungan percobaan; cukup beri jeda backoff.
@@ -459,9 +465,12 @@ export const flushSyncQueue = async (): Promise<number> => {
       retryNotBefore = Date.now() + delay;
       const retrySeconds = Math.ceil(delay / 1000);
       const first = remaining[0];
-      const detail = networkFailureMessage
+      const connection = browserNetworkState();
+      const detail = compactOneLine(networkFailureMessage)
+        + ' · host=' + supabaseHost
+        + ' · koneksi: ' + connection
+        + (connection === 'online' ? ' · host tidak dapat dijangkau' : '')
         + ' · ' + describeSupabaseConfig()
-        + ' · browser: ' + browserNetworkState()
         + ' · antrean tetap aman di perangkat, coba ulang otomatis dalam ' + retrySeconds + ' dtk';
       if (reportedNetworkMessage !== networkFailureMessage) {
         reportedNetworkMessage = networkFailureMessage;

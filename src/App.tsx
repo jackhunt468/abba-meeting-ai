@@ -25,7 +25,7 @@ import {
 
 // Penanda versi/build singkat (disuntikkan vite.config.ts saat build).
 const APP_BUILD_VERSION: string = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev';
-import { supabase, isSupabaseConfigured, getSupabaseClient, describeSupabaseConfig } from './lib/supabase';
+import { supabase, isSupabaseConfigured, getSupabaseClient, describeSupabaseConfig, getSupabaseConfigWarnings, supabaseHost } from './lib/supabase';
 import { Mp3Encoder } from '@breezystack/lamejs';
 
 interface ActionItem {
@@ -914,6 +914,31 @@ const describeCloudError = (error: unknown): string => {
     try { return JSON.stringify(record).slice(0, 300); } catch { return 'error objek'; }
   }
   return String(error ?? 'tanpa detail');
+};
+
+const NETWORK_ERROR_PATTERN = /failed to fetch|networkerror|network request failed|load failed|fetch failed|econnrefused|enotfound|err_internet_disconnected|socket hang up/i;
+
+const isNetworkErrorMessage = (message: string): boolean => NETWORK_ERROR_PATTERN.test(message);
+
+const firstLineSummary = (value: string, max = 240): string => {
+  const line = (value || '').split(/\r?\n/).find((part) => part.trim()) ?? '';
+  return line.trim().slice(0, max);
+};
+
+// Ringkasan satu baris untuk log Cloud Sync: tanpa stack trace panjang.
+// Error jaringan menampilkan ringkasan + host + status koneksi browser.
+const formatConciseCloudError = (error: unknown): string => {
+  const raw = error instanceof Error
+    ? (error.name && error.name !== 'Error' ? error.name + ': ' : '') + error.message
+    : describeCloudError(error);
+  const summary = firstLineSummary(raw) || 'tanpa detail';
+  if (!isNetworkErrorMessage(raw) && !isNetworkErrorMessage(summary)) return summary;
+  const online = typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
+    ? navigator.onLine : true;
+  return summary
+    + ' · host=' + supabaseHost
+    + ' · koneksi: ' + (online ? 'online' : 'offline')
+    + (online ? ' · host tidak dapat dijangkau' : '');
 };
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
@@ -2819,22 +2844,29 @@ export default function App() {
   // di Panel Log Error agar mudah ditelusuri.
   useEffect(() => {
     const handleWindowError = (event: ErrorEvent) => {
+      const networkError = isNetworkErrorMessage(event.message || '')
+        || (event.error instanceof Error && isNetworkErrorMessage(event.error.message));
       appendDiagnosticLog({
         level: 'error',
         module: 'UI / Runtime',
         action: 'window.onerror',
         message: event.message || 'Kesalahan runtime tidak dikenal.',
-        detail: [event.filename, event.lineno ? 'baris ' + event.lineno : '', event.error instanceof Error ? event.error.stack ?? '' : '']
-          .filter(Boolean).join(' · ')
+        detail: networkError
+          ? formatConciseCloudError(event.error instanceof Error ? event.error : event.message)
+          : [event.filename, event.lineno ? 'baris ' + event.lineno : '', event.error instanceof Error ? event.error.stack ?? '' : '']
+            .filter(Boolean).join(' · ')
       });
     };
     const handleRejection = (event: PromiseRejectionEvent) => {
+      const reasonMessage = event.reason instanceof Error ? event.reason.message : String(event.reason ?? '');
       appendDiagnosticLog({
         level: 'error',
         module: 'UI / Runtime',
         action: 'unhandledrejection',
         message: 'Promise ditolak tanpa penanganan.',
-        detail: describeDiagnosticError(event.reason)
+        detail: isNetworkErrorMessage(reasonMessage)
+          ? formatConciseCloudError(event.reason)
+          : describeDiagnosticError(event.reason)
       });
     };
     window.addEventListener('error', handleWindowError);
@@ -2846,6 +2878,19 @@ export default function App() {
   }, []);
 
   const initialSyncErrorLoggedRef = useRef(false);
+
+  // Peringatkan sekali saat build memakai URL/key Supabase fallback.
+  useEffect(() => {
+    for (const warning of getSupabaseConfigWarnings()) {
+      console.warn('[ABBA] ' + warning);
+      appendDiagnosticLog({
+        level: 'warning',
+        module: 'Cloud Sync',
+        action: 'Konfigurasi Supabase',
+        message: warning
+      });
+    }
+  }, []);
 
   // Setiap kegagalan sinkronisasi dari lib offlineSync dicatat ke Panel Log
   // Error (modul "Cloud Sync") dengan error asli: tabel, operasi, meeting,
@@ -3156,8 +3201,8 @@ export default function App() {
                 module: 'Cloud Sync',
                 action: 'Sinkronisasi meetings · select',
                 message: 'Gagal memuat riwayat rapat dari Supabase saat mulai.',
-                detail: describeCloudError(error) + ' · ' + describeSupabaseConfig()
-                  + ' · browser: ' + (navigator.onLine ? 'online' : 'offline')
+                detail: 'Tabel meetings · operasi select · ' + formatConciseCloudError(error)
+                  + ' · ' + describeSupabaseConfig()
               });
             } else if (Array.isArray(data)) {
               for (const row of data as any[]) {
@@ -3196,8 +3241,8 @@ export default function App() {
             module: 'Cloud Sync',
             action: 'Sinkronisasi meetings · select',
             message: 'Gagal memuat riwayat rapat dari Supabase saat mulai.',
-            detail: describeCloudError(cloudError) + ' · ' + describeSupabaseConfig()
-              + ' · browser: ' + (navigator.onLine ? 'online' : 'offline')
+            detail: 'Tabel meetings · operasi select · ' + formatConciseCloudError(cloudError)
+              + ' · ' + describeSupabaseConfig()
           });
         }
       }
@@ -5569,9 +5614,8 @@ export default function App() {
         module: 'Cloud Sync',
         action: 'Sinkronisasi ' + 'meetings' + ' · select',
         message: 'Gagal memuat riwayat rapat dari Supabase.',
-        detail: 'Tabel meetings · operasi select · ' + describeCloudError(error)
+        detail: 'Tabel meetings · operasi select · ' + formatConciseCloudError(error)
           + ' · ' + describeSupabaseConfig()
-          + ' · browser: ' + (navigator.onLine ? 'online' : 'offline')
           + ' · versi ' + APP_BUILD_VERSION
       });
       pushToast('Gagal sinkronisasi cloud.', 'error');
