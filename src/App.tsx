@@ -26,7 +26,7 @@ import { loadGeminiKeys, saveGeminiKeys, testGeminiApiKey, maskGeminiKey, type G
 
 // Penanda versi/build singkat (disuntikkan vite.config.ts saat build).
 const APP_BUILD_VERSION: string = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev';
-import { supabase, isSupabaseConfigured, getSupabaseClient, describeSupabaseConfig, getSupabaseConfigWarnings, supabaseHost } from './lib/supabase';
+import { supabase, isSupabaseConfigured, getSupabaseClient, describeSupabaseConfig, getSupabaseConfigWarnings, supabaseHost, supabaseEnvIsEmpty } from './lib/supabase';
 import { Mp3Encoder } from '@breezystack/lamejs';
 
 interface ActionItem {
@@ -3091,16 +3091,27 @@ export default function App() {
 
   const initialSyncErrorLoggedRef = useRef(false);
 
-  // Peringatkan sekali saat build memakai URL/key Supabase fallback.
+  // Catat status konfigurasi Supabase sekali. Dalam mode lokal yang sengaja
+  // (URL/key kosong) gunakan level info agar Panel Log Error tetap bersih.
   useEffect(() => {
     for (const warning of getSupabaseConfigWarnings()) {
-      console.warn('[ABBA] ' + warning);
-      appendDiagnosticLog({
-        level: 'warning',
-        module: 'Cloud Sync',
-        action: 'Konfigurasi Supabase',
-        message: warning
-      });
+      if (supabaseEnvIsEmpty) {
+        console.info('[ABBA] ' + warning);
+        appendDiagnosticLog({
+          level: 'info',
+          module: 'Cloud Sync',
+          action: 'Konfigurasi Supabase',
+          message: warning
+        });
+      } else {
+        console.warn('[ABBA] ' + warning);
+        appendDiagnosticLog({
+          level: 'warning',
+          module: 'Cloud Sync',
+          action: 'Konfigurasi Supabase',
+          message: warning
+        });
+      }
     }
   }, []);
 

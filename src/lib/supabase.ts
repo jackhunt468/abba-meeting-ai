@@ -28,6 +28,8 @@ export const supabaseKeySource: SupabaseCredentialsSource =
 export const supabaseUrl: string = supabaseUrlSource === 'env' ? rawEnvUrl : '';
 export const supabasePublishableKey: string = supabaseKeySource === 'env' ? rawEnvKey : '';
 
+export const supabaseEnvIsEmpty = !rawEnvUrl && !rawEnvKey;
+
 export const supabaseHost = (() => {
   if (!supabaseUrl) return 'lokal';
   try { return new URL(supabaseUrl).host; } catch { return supabaseUrl; }
