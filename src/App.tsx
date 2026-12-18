@@ -6957,27 +6957,44 @@ export default function App() {
                   : '⚠️ Internet connection lost — Local audio recording (MP3) keeps running safely and notes will sync to the Cloud automatically once you are back online.'}
               </div>
             )}
-            <div className="detail-topbar">
-              <button type="button" className="back-capsule" onClick={() => setSelectedMeetingId(null)}>
-                <ArrowLeft size={14} /> {t('back')}
-              </button>
-            </div>
-
-            <div className="hero-session">
-              <div className="hero-text">
-                <div className="hero-capsules">
-                  <span className={`status-capsule ${selectedMeeting.status === 'completed' ? 'capsule-success' : 'capsule-draft'}`}>
-                    {selectedMeeting.status === 'completed' ? t('completed') : t('draft')}
-                  </span>
-                  <span className="date-capsule">
-                    <Calendar size={12} />
-                    {new Date(selectedMeeting.meeting_date).toLocaleDateString(language === 'id' ? 'id-ID' : 'en-US', { day: 'numeric', month: 'short', year: 'numeric' })}
-                  </span>
-                </div>
-                <h2>{selectedMeeting.title}</h2>
-                <p>{selectedMeeting.description || t('meetingArchive')}</p>
+            <header className="meeting-top-header">
+              <div className="detail-topbar">
+                <button type="button" className="back-capsule" onClick={() => setSelectedMeetingId(null)}>
+                  <ArrowLeft size={14} /> {t('back')}
+                </button>
               </div>
-            </div>
+
+              <div className="hero-session">
+                <div className="hero-text">
+                  <div className="hero-capsules">
+                    <span className={`status-capsule ${selectedMeeting.status === 'completed' ? 'capsule-success' : 'capsule-draft'}`}>
+                      {selectedMeeting.status === 'completed' ? t('completed') : t('draft')}
+                    </span>
+                    <span className="date-capsule">
+                      <Calendar size={12} />
+                      {new Date(selectedMeeting.meeting_date).toLocaleDateString(language === 'id' ? 'id-ID' : 'en-US', { day: 'numeric', month: 'short', year: 'numeric' })}
+                    </span>
+                  </div>
+                  <h2>{selectedMeeting.title}</h2>
+                  <p>{selectedMeeting.description || t('meetingArchive')}</p>
+                </div>
+              </div>
+
+              <div className="meeting-top-status" aria-label={language === 'id' ? 'Ringkasan status sesi' : 'Session status summary'}>
+                <span className={'top-status-chip top-status-timer' + (isRecording ? ' is-live' : '')}>
+                  <Clock size={12} aria-hidden="true" /> {formatAudioTimestamp(recordingSeconds)}
+                </span>
+                <span className="top-status-chip">
+                  Part {recordingPart} • Auto-save 15 mnt
+                </span>
+                <span className={'top-status-chip ' + (localSaveReady ? 'is-ok' : 'is-warn')}>
+                  {localSaveReady ? '✅ ' + t('localSaveBadgeReady') : '⚠️ ' + t('localSaveBadgePending')}
+                </span>
+                <span className={'top-status-chip ' + (isOnline ? 'is-ok' : 'is-warn')}>
+                  {isOnline ? t('networkOnline') : t('networkOffline')}
+                </span>
+              </div>
+            </header>
 
             <div className="grid-workspace workspace-grid-2col">
               <div className="workspace-column ws-col-left">
