@@ -4297,7 +4297,21 @@ export default function App() {
       return;
     }
     const known = new Set(geminiKeys.map((entry) => entry.key));
-    const additions = payload.entries.filter((entry) => !known.has(entry.key));
+    const seen = new Set(known);
+    const additions: GeminiKeyEntry[] = [];
+    for (const entry of payload.entries) {
+      const key = (entry.key || '').trim();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      additions.push({
+        ...entry,
+        id: crypto.randomUUID(),
+        key,
+        label: (entry.label || '').trim() || 'API Key',
+        lastTestStatus: entry.lastTestStatus || 'untested'
+      });
+    }
+    const duplicateCount = payload.entries.length - additions.length;
     if (!additions.length) {
       pushToast('Semua API Key di token sudah ada di perangkat ini.', 'info');
       setKeyTransferToken('');
@@ -4310,7 +4324,11 @@ export default function App() {
       : undefined;
     if (activeMatch) setGeminiActiveId(activeMatch.id);
     setKeyTransferToken('');
-    pushToast(additions.length + ' API Key diimpor dari token konfigurasi.', 'success');
+    pushToast(
+      additions.length + ' API Key diimpor dari token konfigurasi.'
+      + (duplicateCount > 0 ? ' ' + duplicateCount + ' duplikat dilewati.' : ''),
+      'success'
+    );
   };
 
   const copyLiveTranscript = async () => {

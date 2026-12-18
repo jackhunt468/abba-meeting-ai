@@ -155,24 +155,43 @@ interface RawTransferPayload {
   activeKey?: unknown;
 }
 
+const VALID_GEMINI_KEY_STATUSES = new Set<GeminiKeyTestStatus>(['untested', 'ok', 'quota', 'invalid', 'error']);
+
 const parseTransferPayload = (value: string): GeminiKeyTransferPayload | null => {
   try {
     const parsed = JSON.parse(value) as RawTransferPayload;
     const list = Array.isArray(parsed?.entries) ? parsed.entries : [];
     const entries: GeminiKeyEntry[] = [];
-    const seen = new Set<string>();
+    const seenKeys = new Set<string>();
     for (const item of list) {
       if (!item || typeof item !== 'object') continue;
-      const record = item as { label?: unknown; key?: unknown };
+      const record = item as {
+        label?: unknown;
+        key?: unknown;
+        createdAt?: unknown;
+        lastTestedAt?: unknown;
+        lastTestStatus?: unknown;
+        lastTestMessage?: unknown;
+      };
       const key = typeof record.key === 'string' ? record.key.trim() : '';
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      const status = typeof record.lastTestStatus === 'string'
+        && VALID_GEMINI_KEY_STATUSES.has(record.lastTestStatus as GeminiKeyTestStatus)
+        ? (record.lastTestStatus as GeminiKeyTestStatus)
+        : 'untested';
       entries.push({
         id: crypto.randomUUID(),
         label: typeof record.label === 'string' && record.label.trim() ? record.label.trim() : 'API Key',
         key,
-        createdAt: Date.now(),
-        lastTestStatus: 'untested'
+        createdAt: typeof record.createdAt === 'number' && Number.isFinite(record.createdAt)
+          ? record.createdAt
+          : Date.now(),
+        lastTestedAt: typeof record.lastTestedAt === 'number' && Number.isFinite(record.lastTestedAt)
+          ? record.lastTestedAt
+          : undefined,
+        lastTestStatus: status,
+        lastTestMessage: typeof record.lastTestMessage === 'string' ? record.lastTestMessage : undefined
       });
     }
     if (!entries.length) return null;
@@ -186,12 +205,20 @@ const parseTransferPayload = (value: string): GeminiKeyTransferPayload | null =>
 export const exportGeminiKeysToken = (entries: GeminiKeyEntry[], activeId: string): string => {
   const activeKey = entries.find((entry) => entry.id === activeId)?.key ?? '';
   const payload = JSON.stringify({
-    v: 1,
-    entries: entries.map((entry) => ({ label: entry.label, key: entry.key })),
+    v: 2,
+    entries: entries.map((entry) => ({
+      label: entry.label,
+      key: entry.key,
+      createdAt: entry.createdAt,
+      lastTestedAt: entry.lastTestedAt,
+      lastTestStatus: entry.lastTestStatus,
+      lastTestMessage: entry.lastTestMessage
+    })),
     activeKey
   });
   return KEY_TOKEN_PREFIX + encodeValue(payload);
 };
+
 
 export const importGeminiKeysToken = (token: string): GeminiKeyTransferPayload | null => {
   const clean = (token || '').trim();
@@ -203,6 +230,7 @@ export const importGeminiKeysToken = (token: string): GeminiKeyTransferPayload |
   const decoded = decodeValue(clean);
   return decoded ? parseTransferPayload(decoded) : null;
 };
+
 
 // ---------------------------------------------------------------------------
 // Sinkron cloud daftar key (opsional, hanya saat Cloud Sync / Supabase aktif).
@@ -226,8 +254,15 @@ export const pushGeminiKeysToCloud = async (
   if (!client) return { ok: false, skipped: true, message: 'Klien Supabase tidak tersedia.' };
   const activeKey = entries.find((entry) => entry.id === activeId)?.key ?? '';
   const value = encodeValue(JSON.stringify({
-    v: 1,
-    entries: entries.map((entry) => ({ label: entry.label, key: entry.key })),
+    v: 2,
+    entries: entries.map((entry) => ({
+      label: entry.label,
+      key: entry.key,
+      createdAt: entry.createdAt,
+      lastTestedAt: entry.lastTestedAt,
+      lastTestStatus: entry.lastTestStatus,
+      lastTestMessage: entry.lastTestMessage
+    })),
     activeKey
   }));
   try {
