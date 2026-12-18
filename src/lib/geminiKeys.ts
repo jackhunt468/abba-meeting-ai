@@ -1,5 +1,8 @@
-// Pengelolaan daftar Gemini API Key per perangkat (localStorage, tidak disinkron
-// ke cloud). Key disimpan terenkripsi ringan agar tidak tampak polos di storage.
+// Pengelolaan daftar Gemini API Key per perangkat (localStorage) plus
+// ekspor/impor token & sinkron cloud opsional saat Cloud Sync aktif.
+// Key disimpan terenkripsi ringan agar tidak tampak polos di storage.
+import { getSupabaseClient, isSupabaseConfigured } from './supabase';
+
 export type GeminiKeyTestStatus = 'untested' | 'ok' | 'quota' | 'invalid' | 'error';
 
 export interface GeminiKeyEntry {
@@ -132,6 +135,130 @@ export const saveGeminiKeys = (namespace: string, entries: GeminiKeyEntry[], act
   };
   localStorage.setItem(storageKey(namespace), JSON.stringify(payload));
   localStorage.setItem(activeStorageKey(namespace), activeId);
+};
+
+// ---------------------------------------------------------------------------
+// Ekspor / impor token konfigurasi API key (pindah desktop -> Android sekali tempel).
+// ---------------------------------------------------------------------------
+const KEY_TOKEN_PREFIX = 'ABBA-KEYS-1.';
+const CLOUD_SETTINGS_TABLE = 'app_settings';
+const CLOUD_KEYS_SETTING = 'gemini_keys';
+
+export interface GeminiKeyTransferPayload {
+  entries: GeminiKeyEntry[];
+  activeKey: string;
+}
+
+interface RawTransferPayload {
+  v?: unknown;
+  entries?: unknown;
+  activeKey?: unknown;
+}
+
+const parseTransferPayload = (value: string): GeminiKeyTransferPayload | null => {
+  try {
+    const parsed = JSON.parse(value) as RawTransferPayload;
+    const list = Array.isArray(parsed?.entries) ? parsed.entries : [];
+    const entries: GeminiKeyEntry[] = [];
+    const seen = new Set<string>();
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const record = item as { label?: unknown; key?: unknown };
+      const key = typeof record.key === 'string' ? record.key.trim() : '';
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      entries.push({
+        id: crypto.randomUUID(),
+        label: typeof record.label === 'string' && record.label.trim() ? record.label.trim() : 'API Key',
+        key,
+        createdAt: Date.now(),
+        lastTestStatus: 'untested'
+      });
+    }
+    if (!entries.length) return null;
+    const activeKey = typeof parsed?.activeKey === 'string' ? parsed.activeKey.trim() : '';
+    return { entries, activeKey };
+  } catch {
+    return null;
+  }
+};
+
+export const exportGeminiKeysToken = (entries: GeminiKeyEntry[], activeId: string): string => {
+  const activeKey = entries.find((entry) => entry.id === activeId)?.key ?? '';
+  const payload = JSON.stringify({
+    v: 1,
+    entries: entries.map((entry) => ({ label: entry.label, key: entry.key })),
+    activeKey
+  });
+  return KEY_TOKEN_PREFIX + encodeValue(payload);
+};
+
+export const importGeminiKeysToken = (token: string): GeminiKeyTransferPayload | null => {
+  const clean = (token || '').trim();
+  if (!clean) return null;
+  if (clean.startsWith(KEY_TOKEN_PREFIX)) {
+    return parseTransferPayload(decodeValue(clean.slice(KEY_TOKEN_PREFIX.length)));
+  }
+  // Terima juga token mentah (tanpa prefix) agar tempelan tetap berhasil.
+  const decoded = decodeValue(clean);
+  return decoded ? parseTransferPayload(decoded) : null;
+};
+
+// ---------------------------------------------------------------------------
+// Sinkron cloud daftar key (opsional, hanya saat Cloud Sync / Supabase aktif).
+// Nilai disimpan terenkode di tabel app_settings per namespace token.
+// ---------------------------------------------------------------------------
+export interface GeminiKeyCloudResult {
+  ok: boolean;
+  skipped?: boolean;
+  message?: string;
+}
+
+export const pushGeminiKeysToCloud = async (
+  namespace: string,
+  entries: GeminiKeyEntry[],
+  activeId: string
+): Promise<GeminiKeyCloudResult> => {
+  if (!isSupabaseConfigured || !namespace) {
+    return { ok: false, skipped: true, message: 'Cloud Sync belum aktif.' };
+  }
+  const client = getSupabaseClient(namespace);
+  if (!client) return { ok: false, skipped: true, message: 'Klien Supabase tidak tersedia.' };
+  const activeKey = entries.find((entry) => entry.id === activeId)?.key ?? '';
+  const value = encodeValue(JSON.stringify({
+    v: 1,
+    entries: entries.map((entry) => ({ label: entry.label, key: entry.key })),
+    activeKey
+  }));
+  try {
+    const { error } = await client.from(CLOUD_SETTINGS_TABLE).upsert({
+      namespace,
+      key: CLOUD_KEYS_SETTING,
+      value,
+      updated_at: new Date().toISOString()
+    }, { onConflict: 'namespace,key' });
+    if (error) return { ok: false, message: error.message };
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, message: error instanceof Error ? error.message : 'kesalahan jaringan' };
+  }
+};
+
+export const pullGeminiKeysFromCloud = async (namespace: string): Promise<GeminiKeyTransferPayload | null> => {
+  if (!isSupabaseConfigured || !namespace) return null;
+  const client = getSupabaseClient(namespace);
+  if (!client) return null;
+  try {
+    const { data, error } = await client.from(CLOUD_SETTINGS_TABLE)
+      .select('value')
+      .eq('namespace', namespace)
+      .eq('key', CLOUD_KEYS_SETTING)
+      .maybeSingle();
+    if (error || !data || typeof (data as { value?: unknown }).value !== 'string') return null;
+    return parseTransferPayload(decodeValue((data as { value: string }).value));
+  } catch {
+    return null;
+  }
 };
 
 export const testGeminiApiKey = async (key: string): Promise<GeminiKeyTestResult> => {

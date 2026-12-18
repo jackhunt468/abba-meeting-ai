@@ -4,7 +4,8 @@ import {
   FileText, CheckCircle2, Circle, Copy, Check, 
   Share2, Download, Trash2, Search, Volume2, Tag, X, Send,
   Upload, Printer, ArchiveRestore, Archive, FileAudio, Settings as SettingsIcon,
-  ChevronDown, ChevronUp, ArrowDown, AlertTriangle
+  ChevronDown, ChevronUp, ArrowDown, AlertTriangle,
+  RefreshCw, LogOut, KeyRound, Star
 } from 'lucide-react';
 import './App.css';
 import {
@@ -22,7 +23,11 @@ import {
   SYNC_ERROR_EVENT,
   type SyncFailureDetail
 } from './lib/offlineSync';
-import { loadGeminiKeys, saveGeminiKeys, testGeminiApiKey, maskGeminiKey, type GeminiKeyEntry } from './lib/geminiKeys';
+import {
+  loadGeminiKeys, saveGeminiKeys, testGeminiApiKey, maskGeminiKey,
+  exportGeminiKeysToken, importGeminiKeysToken, pushGeminiKeysToCloud, pullGeminiKeysFromCloud,
+  type GeminiKeyEntry
+} from './lib/geminiKeys';
 
 // Penanda versi/build singkat (disuntikkan vite.config.ts saat build).
 const APP_BUILD_VERSION: string = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev';
@@ -2943,6 +2948,20 @@ export default function App() {
   const toggleCompactPanel = (key: string) =>
     setCompactPanels((prev) => ({ ...prev, [key]: !prev[key] }));
   const isCompactCollapsed = (key: string) => Boolean(compactPanels[key]);
+  // Panel khusus Android (<=768px): 'none' = fokus Live Transcript; panel lain dibuka satu per satu.
+  const [androidPanel, setAndroidPanel] = useState<'none' | 'recorder' | 'upload' | 'brief' | 'recent'>('none');
+  const openAndroidPanel = (panel: 'none' | 'recorder' | 'upload' | 'brief' | 'recent') => {
+    setAndroidPanel(panel);
+    if (panel === 'none') return;
+    if (panel === 'upload') {
+      setIsUploadOpen(true);
+      return;
+    }
+    setCompactPanels((prev) => ({ ...prev, [panel]: false }));
+  };
+  const [keyTransferToken, setKeyTransferToken] = useState('');
+  const [keyCloudReady, setKeyCloudReady] = useState(false);
+  const geminiKeysRef = useRef<GeminiKeyEntry[]>([]);
   const [syncErrorDetail, setSyncErrorDetail] = useState<string | null>(() => getSyncErrorDetail());
   const [liveInterim, setLiveInterim] = useState('');
   const [isLiveListening, setIsLiveListening] = useState(false);
@@ -3724,10 +3743,66 @@ export default function App() {
   }, [auth]);
 
   useEffect(() => {
+    geminiKeysRef.current = geminiKeys;
     if (!auth) return;
     saveGeminiKeys(getSessionNamespace(auth), geminiKeys, geminiActiveId);
     configureGeminiRuntimePool(geminiKeys, geminiActiveId, ENV_GEMINI_API_KEY);
   }, [auth, geminiKeys, geminiActiveId]);
+
+  // Tarik daftar Gemini API Key dari cloud saat login/online (Android tidak perlu ketik ulang).
+  useEffect(() => {
+    if (!auth) {
+      setKeyCloudReady(false);
+      return;
+    }
+    let active = true;
+    setKeyCloudReady(false);
+    const pull = async () => {
+      if (isSupabaseConfigured && (typeof navigator === 'undefined' || navigator.onLine)) {
+        try {
+          const cloud = await pullGeminiKeysFromCloud(getSessionNamespace(auth));
+          if (active && cloud && cloud.entries.length) {
+            const current = geminiKeysRef.current;
+            const known = new Set(current.map((entry) => entry.key));
+            const additions = cloud.entries.filter((entry) => !known.has(entry.key));
+            if (additions.length) {
+              setGeminiKeys((previous) => {
+                const prevKeys = new Set(previous.map((entry) => entry.key));
+                const fresh = additions.filter((entry) => !prevKeys.has(entry.key));
+                return fresh.length ? [...previous, ...fresh] : previous;
+              });
+            }
+            if (cloud.activeKey) {
+              const match = [...current, ...additions].find((entry) => entry.key === cloud.activeKey);
+              if (match) setGeminiActiveId((previous) => previous || match.id);
+            }
+          }
+        } catch (error) {
+          console.warn('Sinkronisasi API key dari cloud dilewati:', error instanceof Error ? error.message : error);
+        }
+      }
+      if (active) setKeyCloudReady(true);
+    };
+    void pull();
+    return () => { active = false; };
+  }, [auth, isOnline]);
+
+  // Simpan otomatis daftar key ke cloud saat Cloud Sync aktif (debounced, tanpa log isi key).
+  useEffect(() => {
+    if (!auth || !keyCloudReady || !isSupabaseConfigured) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    const space = getSessionNamespace(auth);
+    const timer = window.setTimeout(() => {
+      void pushGeminiKeysToCloud(space, geminiKeys, geminiActiveId)
+        .then((result) => {
+          if (!result.ok && !result.skipped) {
+            console.warn('Sinkronisasi API key ke cloud tertunda:', result.message);
+          }
+        })
+        .catch((error) => console.warn('Sinkronisasi API key ke cloud gagal:', error instanceof Error ? error.message : error));
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [auth, keyCloudReady, geminiKeys, geminiActiveId, isOnline]);
 
   useEffect(() => {
     if (!auth) return;
@@ -4186,6 +4261,77 @@ export default function App() {
     pushToast(result.message, result.status === 'ok' ? 'success' : 'warning');
   };
 
+  const exportGeminiKeys = async () => {
+    if (!geminiKeys.length) {
+      pushToast('Belum ada API Key untuk diekspor.', 'warning');
+      return;
+    }
+    const token = exportGeminiKeysToken(geminiKeys, geminiActiveId);
+    setKeyTransferToken(token);
+    try {
+      await navigator.clipboard.writeText(token);
+      pushToast('Token konfigurasi disalin. Tempel sekali di Android -> Impor Key.', 'success');
+    } catch {
+      pushToast('Token konfigurasi siap. Salin manual dari kolom token.', 'info');
+    }
+  };
+
+  const pasteGeminiKeysClipboard = async () => {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text.trim()) {
+        pushToast('Clipboard kosong.', 'warning');
+        return;
+      }
+      setKeyTransferToken(text.trim());
+      pushToast('Token ditempel dari clipboard. Klik Impor Key.', 'success');
+    } catch {
+      pushToast('Izinkan akses clipboard atau tempel token manual di kolom.', 'warning');
+    }
+  };
+
+  const importGeminiKeys = () => {
+    const payload = importGeminiKeysToken(keyTransferToken);
+    if (!payload) {
+      pushToast('Token konfigurasi tidak valid.', 'warning');
+      return;
+    }
+    const known = new Set(geminiKeys.map((entry) => entry.key));
+    const additions = payload.entries.filter((entry) => !known.has(entry.key));
+    if (!additions.length) {
+      pushToast('Semua API Key di token sudah ada di perangkat ini.', 'info');
+      setKeyTransferToken('');
+      return;
+    }
+    const merged = [...geminiKeys, ...additions];
+    setGeminiKeys(merged);
+    const activeMatch = payload.activeKey
+      ? merged.find((entry) => entry.key === payload.activeKey)
+      : undefined;
+    if (activeMatch) setGeminiActiveId(activeMatch.id);
+    setKeyTransferToken('');
+    pushToast(additions.length + ' API Key diimpor dari token konfigurasi.', 'success');
+  };
+
+  const copyLiveTranscript = async () => {
+    const text = segments.length
+      ? segments.map((segment) =>
+        '[' + segment.timestamp + ']' + (segment.speaker ? ' ' + segment.speaker : '') + '\n' + segment.text
+      ).join('\n\n')
+      : transcriptDraft.trim();
+    if (!text) {
+      pushToast('Transkrip masih kosong.', 'warning');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      pushToast('Transkrip disalin ke clipboard.', 'success');
+    } catch (error) {
+      console.error('Transkrip gagal disalin:', error);
+      pushToast('Transkrip gagal disalin ke clipboard.', 'error');
+    }
+  };
+
   const openCreateMeetingModal = () => {
     setNewTitle('');
     setNewDesc('');
@@ -4251,6 +4397,7 @@ export default function App() {
   };
 
   const openMeetingDetail = (meeting: Meeting) => {
+    setAndroidPanel('none');
     setSelectedMeetingId(meeting.id);
   };
 
@@ -6775,6 +6922,12 @@ export default function App() {
       <nav className="capsule-nav no-print">
         <div className="brand-group">
           <div className="brand-icon"><img src="/logo-abba.png" alt="" /></div>
+          <span
+            className={'brand-status-dot ' + (isOnline ? 'is-online' : 'is-offline')}
+            role="status"
+            aria-label={isOnline ? t('networkOnline') : t('networkOffline')}
+            title={isOnline ? t('networkOnline') : t('networkOffline')}
+          />
           <div>
             <div className="brand-title">ABBA Smart Meeting</div>
             <div className="brand-sub app-version-sub">{t('appSubtitle')} · {APP_BUILD_VERSION}</div>
@@ -6817,11 +6970,13 @@ export default function App() {
           )}
           <button
             type="button"
-            className={'action-pill pill-secondary mac-dup-nav' + guideTargetClass('home-sync')}
+            className={'action-pill pill-secondary mac-dup-nav mobile-nav-btn' + guideTargetClass('home-sync')}
             onClick={() => void handleSyncCloud()}
             title="Sinkronkan Cloud"
+            aria-label="Sinkronkan Cloud"
           >
-            🔄 Sinkronkan Cloud
+            <RefreshCw size={16} className="mobile-only-icon" aria-hidden="true" />
+            <span className="nav-btn-label">🔄 Sinkronkan Cloud</span>
           </button>
           <span
             className={'sync-status-badge' + (syncQueueCount > 0 ? ' is-pending' : !isOnline ? ' is-offline' : '')}
@@ -6865,25 +7020,35 @@ export default function App() {
           </button>
           <button
             type="button"
-            className={'action-pill mac-dup-nav log-badge-btn' + (errorLogCount > 0 ? ' has-alerts' : '')}
+            className={'action-pill mac-dup-nav log-badge-btn mobile-nav-btn' + (errorLogCount > 0 ? ' has-alerts' : '')}
             onClick={() => setShowLogPanel(true)}
             title="Buka Panel Log Error terpusat"
+            aria-label="Buka Panel Log Error terpusat"
             aria-haspopup="dialog"
           >
-            <AlertTriangle size={14} /> Log Error ({errorLogCount})
+            <AlertTriangle size={14} aria-hidden="true" /> <span className="nav-btn-label">Log Error ({errorLogCount})</span>
           </button>
           <button
             type="button"
-            className={'action-pill pill-secondary' + guideTargetClass('home-settings')}
+            className={'action-pill pill-secondary mobile-nav-btn' + guideTargetClass('home-settings')}
+            title={t('settings')}
+            aria-label={t('settings')}
             onClick={() => {
               setShowSettingsModal(true);
               void refreshStorageEstimate();
             }}
           >
-            <SettingsIcon size={14} /> {t('settings')}
+            <SettingsIcon size={14} aria-hidden="true" /> <span className="nav-btn-label">{t('settings')}</span>
           </button>
-          <button type="button" className="action-pill pill-secondary" onClick={() => logout()}>
-            {t('logout')}
+          <button
+            type="button"
+            className="action-pill pill-secondary mobile-nav-btn"
+            title={t('logout')}
+            aria-label={t('logout')}
+            onClick={() => logout()}
+          >
+            <LogOut size={16} className="mobile-only-icon" aria-hidden="true" />
+            <span className="nav-btn-label">{t('logout')}</span>
           </button>
         </div>
       </nav>
@@ -6949,7 +7114,7 @@ export default function App() {
 
       <div className="content-container">
         {selectedMeeting ? (
-          <div className={`detail-view ${!isOnline ? 'has-offline-banner' : ''}`}>
+          <div className={`detail-view android-panel-${androidPanel} ${!isOnline ? 'has-offline-banner' : ''}`}>
             {!isOnline && (
               <div className="offline-recording-banner" role="status" aria-live="polite">
                 {language === 'id'
@@ -6995,6 +7160,64 @@ export default function App() {
                 </span>
               </div>
             </header>
+
+            <div className="android-panel-bar no-print" role="tablist" aria-label="Panel ruang rapat Android">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={androidPanel === 'none'}
+                className={'android-panel-btn' + (androidPanel === 'none' ? ' is-active' : '')}
+                onClick={() => openAndroidPanel('none')}
+                title="Live Transcript"
+                aria-label="Live Transcript"
+              >
+                <FileText size={17} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={androidPanel === 'recorder'}
+                className={'android-panel-btn' + (androidPanel === 'recorder' ? ' is-active' : '')}
+                onClick={() => openAndroidPanel(androidPanel === 'recorder' ? 'none' : 'recorder')}
+                title="Voice Stream"
+                aria-label="Voice Stream"
+              >
+                <Mic size={17} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={androidPanel === 'upload'}
+                className={'android-panel-btn' + (androidPanel === 'upload' ? ' is-active' : '')}
+                onClick={() => openAndroidPanel(androidPanel === 'upload' ? 'none' : 'upload')}
+                title="Impor Materi"
+                aria-label="Impor Materi"
+              >
+                <Upload size={17} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={androidPanel === 'brief'}
+                className={'android-panel-btn' + (androidPanel === 'brief' ? ' is-active' : '')}
+                onClick={() => openAndroidPanel(androidPanel === 'brief' ? 'none' : 'brief')}
+                title="Intelligence Brief"
+                aria-label="Intelligence Brief"
+              >
+                <Sparkles size={17} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={androidPanel === 'recent'}
+                className={'android-panel-btn' + (androidPanel === 'recent' ? ' is-active' : '')}
+                onClick={() => openAndroidPanel(androidPanel === 'recent' ? 'none' : 'recent')}
+                title="Riwayat Rapat"
+                aria-label="Riwayat Rapat"
+              >
+                <Archive size={17} aria-hidden="true" />
+              </button>
+            </div>
 
             <div className="grid-workspace workspace-grid-2col">
               <div className="workspace-column ws-col-left">
@@ -7359,6 +7582,34 @@ export default function App() {
                         <ArrowDown size={13} />
                       </button>
                     </div>
+                  </div>
+
+                  <div className="android-transcript-quick no-print" role="toolbar" aria-label="Aksi cepat transkrip">
+                    <button
+                      type="button"
+                      onClick={() => void copyLiveTranscript()}
+                      title="Salin transkrip"
+                      aria-label="Salin transkrip"
+                    >
+                      <Copy size={16} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={markMoment}
+                      disabled={!segments.length}
+                      title="Tandai momen terbaru"
+                      aria-label="Tandai momen terbaru"
+                    >
+                      <Star size={16} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => reviewListRef.current?.scrollTo({ top: reviewListRef.current.scrollHeight, behavior: 'smooth' })}
+                      title="Ke transkrip terbaru"
+                      aria-label="Ke transkrip terbaru"
+                    >
+                      <ArrowDown size={16} aria-hidden="true" />
+                    </button>
                   </div>
 
                   <div className="transcript-live-status-strip" role="status" aria-live="polite">
@@ -8071,6 +8322,39 @@ export default function App() {
                           <p className="settings-help">Belum ada API Key. Tempel key lalu klik Tambah Key.</p>
                         )}
                       </div>
+                      <div className="gemini-key-transfer">
+                        <div className="gemini-key-transfer-head">
+                          <strong>Ekspor / Impor Key — Desktop ke Android</strong>
+                        </div>
+                        <p className="settings-help">
+                          Klik Salin Token di perangkat ini, lalu di Android buka Pengaturan ini, klik Tempel, dan Impor Key. Key tetap tampil tersamar di daftar.
+                          {isSupabaseConfigured
+                            ? ' Saat Cloud Sync aktif, daftar key juga tersinkron otomatis lewat akun.'
+                            : ' Sinkron cloud otomatis aktif saat Cloud Sync dikonfigurasi.'}
+                        </p>
+                        <div className="gemini-key-transfer-row">
+                          <input
+                            className="modal-input"
+                            type="password"
+                            autoComplete="off"
+                            placeholder="Tempel token konfigurasi di sini"
+                            aria-label="Token konfigurasi API key"
+                            value={keyTransferToken}
+                            onChange={(event) => setKeyTransferToken(event.target.value)}
+                          />
+                        </div>
+                        <div className="gemini-key-transfer-actions">
+                          <button type="button" onClick={() => void exportGeminiKeys()}>
+                            <Copy size={13} aria-hidden="true" /> Salin Token
+                          </button>
+                          <button type="button" onClick={() => void pasteGeminiKeysClipboard()}>
+                            Tempel
+                          </button>
+                          <button type="button" onClick={importGeminiKeys}>
+                            <KeyRound size={13} aria-hidden="true" /> Impor Key
+                          </button>
+                        </div>
+                      </div>
                       <p className="settings-help">Status cooldown: {aiCooldownSeconds > 0 ? 'Semua key dibatasi ' + aiCooldownSeconds + ' dtk' : 'Tidak ada cooldown'}</p>
                     </section>
                   </div>
@@ -8613,7 +8897,7 @@ export default function App() {
             <>
               {isRecording ? (
                 <button type="button" className="mac-dock-btn mac-dock-primary is-recording" onClick={stopRecording} aria-label={t('stopRecording')} title={t('stopRecording')}>
-                  <Square size={16} aria-hidden="true" /> Stop
+                  <Square size={16} aria-hidden="true" /> <span className="mac-dock-label">Stop</span>
                 </button>
               ) : (
                 <button
@@ -8624,7 +8908,7 @@ export default function App() {
                   aria-label={t('startRecording')}
                   title={!localSaveReady ? 'Aktifkan penyimpanan lokal terlebih dahulu' : t('startRecording')}
                 >
-                  <Mic size={16} aria-hidden="true" /> {language === 'id' ? 'Rekam' : 'Record'}
+                  <Mic size={16} aria-hidden="true" /> <span className="mac-dock-label">{language === 'id' ? 'Rekam' : 'Record'}</span>
                 </button>
               )}
               <button
@@ -8632,22 +8916,25 @@ export default function App() {
                 className="mac-dock-btn"
                 onClick={markMoment}
                 disabled={!segments.length}
+                aria-label={language === 'id' ? 'Tandai momen' : 'Mark moment'}
                 title="Tandai segmen terbaru sebagai momen penting (⭐) agar diprioritaskan di Intelligence Brief"
               >
-                ⭐ {language === 'id' ? 'Momen' : 'Moment'}
+                <span className="mac-dock-symbol" aria-hidden="true">⭐</span> <span className="mac-dock-label">{language === 'id' ? 'Momen' : 'Moment'}</span>
               </button>
             </>
           ) : (
-            <button type="button" className="mac-dock-btn mac-dock-primary" onClick={openCreateMeetingModal}>
-              <Plus size={15} aria-hidden="true" /> {t('newMeeting')}
+            <button type="button" className="mac-dock-btn mac-dock-primary" onClick={openCreateMeetingModal} aria-label={t('newMeeting')} title={t('newMeeting')}>
+              <Plus size={15} aria-hidden="true" /> <span className="mac-dock-label">{t('newMeeting')}</span>
             </button>
           )}
-          <button type="button" className="mac-dock-btn" onClick={() => void handleSyncCloud()} title="Sinkronkan Cloud">
-            🔄 Sync
+          <button type="button" className="mac-dock-btn" onClick={() => void handleSyncCloud()} title="Sinkronkan Cloud" aria-label="Sinkronkan Cloud">
+            <RefreshCw size={16} className="mac-dock-icon" aria-hidden="true" />
+            <span className="mac-dock-label">Sync</span>
             {syncQueueCount > 0 && <span className="mac-dock-badge">{syncQueueCount}</span>}
           </button>
-          <button type="button" className="mac-dock-btn" onClick={() => setShowLogPanel(true)} title="Buka Panel Log Error terpusat" aria-haspopup="dialog">
-            <AlertTriangle size={15} aria-hidden="true" /> Log
+          <button type="button" className="mac-dock-btn" onClick={() => setShowLogPanel(true)} title="Buka Panel Log Error terpusat" aria-label="Buka Panel Log Error terpusat" aria-haspopup="dialog">
+            <AlertTriangle size={15} aria-hidden="true" />
+            <span className="mac-dock-label">Log</span>
             {errorLogCount > 0 && <span className="mac-dock-badge">{errorLogCount}</span>}
           </button>
         </div>

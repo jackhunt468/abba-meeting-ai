@@ -148,3 +148,47 @@ revoke all on function public.get_meeting_by_viewer_code(text) from public;
 grant execute on function public.get_meeting_by_viewer_code(text) to anon, authenticated;
 
 -- RPC tidak boleh menulis: tidak ada fungsi insert/update/delete khusus viewer.
+
+-- ---------------------------------------------------------------------------
+-- Tabel pengaturan lintas perangkat (mis. daftar Gemini API Key dari Pengaturan
+-- desktop agar Android tidak perlu mengetik ulang). Nilai disimpan terenkode.
+-- RLS tetap mengisolasi per namespace token.
+-- ---------------------------------------------------------------------------
+create table if not exists public.app_settings (
+  namespace  text not null,
+  key        text not null,
+  value      text not null,
+  updated_at timestamptz not null default now(),
+  primary key (namespace, key)
+);
+
+alter table public.app_settings enable row level security;
+alter table public.app_settings force row level security;
+
+drop policy if exists "abba settings select" on public.app_settings;
+create policy "abba settings select"
+  on public.app_settings for select
+  to anon, authenticated
+  using (namespace = public.abba_request_namespace());
+
+drop policy if exists "abba settings insert" on public.app_settings;
+create policy "abba settings insert"
+  on public.app_settings for insert
+  to anon, authenticated
+  with check (namespace = public.abba_request_namespace());
+
+drop policy if exists "abba settings update" on public.app_settings;
+create policy "abba settings update"
+  on public.app_settings for update
+  to anon, authenticated
+  using (namespace = public.abba_request_namespace())
+  with check (namespace = public.abba_request_namespace());
+
+drop policy if exists "abba settings delete" on public.app_settings;
+create policy "abba settings delete"
+  on public.app_settings for delete
+  to anon, authenticated
+  using (namespace = public.abba_request_namespace());
+
+revoke all on public.app_settings from anon, authenticated;
+grant select, insert, update, delete on public.app_settings to anon, authenticated;
