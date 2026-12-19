@@ -582,7 +582,7 @@ const LIVE_FALLBACK_CHUNK_MS = 10_000;
 const LIVE_INTERIM_MAX_CHARS = 180;
 // Auto-chunking: kalimat interim sepanjang ini langsung dikunci jadi segmen.
 const LIVE_INTERIM_MAX_WORDS = 18;
-const LIVE_SILENCE_COMMIT_MS = 1500;
+const LIVE_SILENCE_COMMIT_MS = 1100;
 const LIVE_CONTINUOUS_COMMIT_MS = 12000;
 // Tulis riwayat teks (localStorage + IndexedDB) setelah jeda singkat ini.
 const PERSIST_DEBOUNCE_MS = 1500;
@@ -2817,6 +2817,8 @@ const deleteStoredAudio = async (namespace: string, meetingId: string): Promise<
 };
 
 
+const loggedSupabaseConfigWarnings = new Set<string>();
+
 export default function App() {
   const [registry, setRegistry] = useState<TokenRecord[]>([]);
   const [auth, setAuth] = useState<AuthSession | null>(null);
@@ -2844,6 +2846,7 @@ export default function App() {
   const [showLogPanel, setShowLogPanel] = useState(false);
   const [logFilter, setLogFilter] = useState<'all' | DiagnosticModule>('all');
   const diagnosticLogs = useSyncExternalStore(subscribeDiagnosticLogs, getDiagnosticLogSnapshot);
+  const shouldAutoScrollTranscriptRef = useRef(true);
 
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
@@ -3035,6 +3038,7 @@ export default function App() {
   const recordingStartedAtRef = useRef(0);
   const liveUtteranceStartRef = useRef<number | null>(null);
   const liveInterimRef = useRef('');
+  const flushInterimToHistoryRef = useRef<() => boolean>(() => false);
   const liveContinuousTimerRef = useRef<number | null>(null);
   const lastFlushedTextRef = useRef('');
   const liveChunkPrefixRef = useRef('');
@@ -3042,7 +3046,7 @@ export default function App() {
   const persistMeetingsRef = useRef<() => void>(() => undefined);
   const liveFallbackTimerRef = useRef<number | null>(null);
   const liveFallbackActiveRef = useRef(false);
-  const liveFallbackBusyRef = useRef(false);
+  const liveFallbackRunIdRef = useRef(0);
   // Ingat error AI terakhir agar banner yang sama tidak muncul berulang kali.
   const lastAiErrorRef = useRef<{ message: string; at: number }>({ message: '', at: 0 });
   const installPromptRef = useRef<BeforeInstallPromptEventLike | null>(null);
@@ -3213,6 +3217,8 @@ export default function App() {
   // (URL/key kosong) gunakan level info agar Panel Log Error tetap bersih.
   useEffect(() => {
     for (const warning of getSupabaseConfigWarnings()) {
+      if (loggedSupabaseConfigWarnings.has(warning)) continue;
+      loggedSupabaseConfigWarnings.add(warning);
       if (supabaseEnvIsEmpty) {
         console.info('[ABBA] ' + warning);
         appendDiagnosticLog({
@@ -3409,12 +3415,26 @@ export default function App() {
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [isRecording]);
 
+  const scrollTranscriptToLatest = (behavior: ScrollBehavior = 'smooth') => {
+    const list = reviewListRef.current;
+    shouldAutoScrollTranscriptRef.current = true;
+    if (list) list.scrollTo({ top: list.scrollHeight, behavior });
+  };
+  const handleTranscriptListScroll = (event: React.UIEvent<HTMLDivElement>) => {
+    const list = event.currentTarget;
+    shouldAutoScrollTranscriptRef.current = list.scrollHeight - list.scrollTop - list.clientHeight <= 48;
+  };
+
+  useEffect(() => {
+    shouldAutoScrollTranscriptRef.current = true;
+  }, [selectedMeetingId]);
+
   useEffect(() => {
     if (!isRecording || transcriptMode !== 'review') return;
     const list = reviewListRef.current;
-    if (!list) return;
+    if (!list || !shouldAutoScrollTranscriptRef.current) return;
     const frame = window.requestAnimationFrame(() => {
-      list.scrollTo({ top: list.scrollHeight, behavior: 'smooth' });
+      if (shouldAutoScrollTranscriptRef.current) list.scrollTo({ top: list.scrollHeight, behavior: 'auto' });
     });
     return () => window.cancelAnimationFrame(frame);
   }, [segments, liveInterim, isRecording, transcriptMode]);
@@ -4973,25 +4993,41 @@ export default function App() {
   const recordingElapsedSeconds = () =>
     (recordingStartedAtRef.current ? Math.max(0, Math.floor((Date.now() - recordingStartedAtRef.current) / 1000)) : 0);
 
+  const stripTranscriptOverlap = (previousText: string, nextText: string): string => {
+    const previousTokens = Array.from(previousText.matchAll(/[\p{L}\p{N}]+/gu), (match) => ({
+      value: match[0].normalize('NFKC').toLocaleLowerCase(),
+      end: (match.index ?? 0) + match[0].length
+    }));
+    const nextTokens = Array.from(nextText.matchAll(/[\p{L}\p{N}]+/gu), (match) => ({
+      value: match[0].normalize('NFKC').toLocaleLowerCase(),
+      end: (match.index ?? 0) + match[0].length
+    }));
+    const maxOverlap = Math.min(previousTokens.length, nextTokens.length, 20);
+    for (let overlap = maxOverlap; overlap > 0; overlap -= 1) {
+      const previousStart = previousTokens.length - overlap;
+      const matches = previousTokens.slice(previousStart).every((token, index) =>
+        token.value === nextTokens[index]?.value);
+      if (!matches) continue;
+      if (overlap === 1 && nextTokens[0].value.length < 4) continue;
+      return nextText.slice(nextTokens[overlap - 1].end).replace(/^[\s,;:.!?…—-]+/u, '').trim();
+    }
+    return nextText.trim();
+  };
+
   // Kunci satu kalimat Live Caption menjadi segmen ber-timestamp dan simpan
   // permanen (localStorage + IndexedDB + antrean Supabase) tanpa API key.
   const commitLiveSegment = (text: string, startSeconds: number, fromInterim = false): boolean => {
     const meetingId = recordingMeetingIdRef.current;
-    const clean = text.trim().replace(/^[.,;:!?…\s]+/, '');
+    const raw = text.trim().replace(/^[.,;:!?…\s]+/, '');
+    const recentFinalText = liveSegmentsRef.current.slice(-5).map((item) => item.text).join(' ');
+    const clean = stripTranscriptOverlap(recentFinalText, raw);
     if (!meetingId || !clean || !/[\p{L}\p{N}]/u.test(clean)) return false;
     const last = liveSegmentsRef.current[liveSegmentsRef.current.length - 1];
     const seconds = Math.max(startSeconds, last ? timestampToSeconds(last.timestamp) : 0);
     const segment = createTranscriptSegment(clean, formatAudioTimestamp(seconds), 0.92);
-    const normalized = segment.text.toLowerCase();
-    // Web Speech kadang mengulang hasil yang sama (final setelah potongan
-    // interim): jangan sampai segmen kembar menumpuk di riwayat.
-    const duplicated = liveSegmentsRef.current.slice(-4).some((item) => {
-      const existing = item.text.trim().toLowerCase();
-      return existing === normalized || existing.endsWith(normalized) || normalized.endsWith(existing);
-    });
-    if (duplicated) return false;
     liveSegmentsRef.current = [...liveSegmentsRef.current, segment];
-    if (fromInterim) liveChunkPrefixRef.current = clean;
+    liveFinalRef.current = liveSegmentsRef.current.map((item) => item.text).join(' ').trim();
+    if (fromInterim) liveChunkPrefixRef.current = segment.text;
     persistTranscript(
       mergeTranscriptSegments(recordingBaselineRef.current, liveSegmentsRef.current),
       meetingId
@@ -5028,6 +5064,15 @@ export default function App() {
     return committed;
   };
 
+  useEffect(() => {
+    flushInterimToHistoryRef.current = flushInterimToHistory;
+  });
+
+  useEffect(() => {
+    if (!isRecording || selectedMeetingId === recordingMeetingIdRef.current) return;
+    flushInterimToHistoryRef.current();
+  }, [selectedMeetingId, isRecording]);
+
   const startLiveRecognition = () => {
     if (!liveCaptionEnabledRef.current) return;
     // Web Speech API meminta izin mikrofonnya sendiri. Jalankan hanya setelah
@@ -5044,7 +5089,7 @@ export default function App() {
     } catch {
       // abaikan penghentian instance lama
     }
-    liveFinalRef.current = '';
+    liveFinalRef.current = liveSegmentsRef.current.map((segment) => segment.text).join(' ').trim();
     liveUtteranceStartRef.current = null;
     liveInterimRef.current = '';
     liveChunkPrefixRef.current = '';
@@ -5067,16 +5112,11 @@ export default function App() {
     };
     // Potongan interim yang sudah dikunci tidak boleh masuk lagi saat Web Speech
     // mengirim ulang seluruh kalimat pada event berikutnya.
-    const stripCommittedChunk = (value: string): string => {
-      const clean = value.trim();
-      const prefix = liveChunkPrefixRef.current.trim();
-      if (!prefix) return clean;
-      const lowerClean = clean.toLowerCase();
-      const lowerPrefix = prefix.toLowerCase();
-      if (lowerClean.startsWith(lowerPrefix)) return clean.slice(prefix.length).trim();
-      if (lowerPrefix.startsWith(lowerClean)) return '';
-      return clean;
-    };
+    const stripCommittedChunk = (value: string): string =>
+      stripTranscriptOverlap(
+        [...liveSegmentsRef.current.slice(-5).map((segment) => segment.text), liveChunkPrefixRef.current].join(' '),
+        value
+      );
     recognition.onresult = (event) => {
       let interim = '';
       let finalText = '';
@@ -5108,7 +5148,8 @@ export default function App() {
             liveSilenceTimerRef.current = null;
             const tail = liveInterimRef.current.trim();
             if (!tail) return;
-            commitLiveSegment(tail, liveUtteranceStartRef.current ?? recordingElapsedSeconds(), true);
+            const committed = commitLiveSegment(tail, liveUtteranceStartRef.current ?? recordingElapsedSeconds(), true);
+            if (committed) lastFlushedTextRef.current = tail;
             liveInterimRef.current = '';
             liveUtteranceStartRef.current = null;
             setLiveInterim('');
@@ -5120,12 +5161,11 @@ export default function App() {
         const startedAt = liveUtteranceStartRef.current ?? recordingElapsedSeconds();
         const clean = stripCommittedChunk(finalText);
         liveChunkPrefixRef.current = '';
-        liveInterimRef.current = '';
         liveUtteranceStartRef.current = null;
         if (clean) {
-          liveFinalRef.current = `${liveFinalRef.current} ${clean}`.trim();
           commitLiveSegment(clean, startedAt);
         }
+        liveInterimRef.current = '';
         setLiveInterim('');
       }
     };
@@ -5185,7 +5225,7 @@ export default function App() {
 
   const stopLiveFallback = () => {
     liveFallbackActiveRef.current = false;
-    liveFallbackBusyRef.current = false;
+    liveFallbackRunIdRef.current += 1;
     if (liveFallbackTimerRef.current !== null) {
       window.clearTimeout(liveFallbackTimerRef.current);
       liveFallbackTimerRef.current = null;
@@ -5238,8 +5278,62 @@ export default function App() {
       return;
     }
     liveFallbackActiveRef.current = true;
+    const runId = ++liveFallbackRunIdRef.current;
+    const isCurrentRun = () =>
+      liveFallbackActiveRef.current
+      && liveFallbackRunIdRef.current === runId
+      && recordingMeetingIdRef.current === meetingId;
     setLiveSpeechNotice('Live Caption memakai Gemini (potongan 10 detik).');
-    while (liveFallbackActiveRef.current && recordingMeetingIdRef.current === meetingId) {
+    let pendingChunk: { blob: Blob; startedAt: number } | null = null;
+    let processing = false;
+    const processPendingChunk = async () => {
+      if (processing || !pendingChunk || !isCurrentRun()) return;
+      if (geminiCooldownRemainingMs() > 0) return;
+      processing = true;
+      const currentChunk = pendingChunk;
+      pendingChunk = null;
+      try {
+        const segments = await transcribeInlineAudio(
+          apiKey,
+          await readBlobAsBase64(currentChunk.blob, 'live-' + meetingId + '-' + currentChunk.startedAt + '.webm'),
+          currentChunk.blob.type || 'audio/webm',
+          currentChunk.startedAt
+        );
+        if (!isCurrentRun() || !segments.length) return;
+        const recentText = () => liveSegmentsRef.current.slice(-5).map((segment) => segment.text).join(' ');
+        let overlapSource = recentText();
+        const fresh: TranscriptSegment[] = [];
+        for (const segment of segments) {
+          const text = stripTranscriptOverlap(overlapSource, segment.text);
+          if (!text) continue;
+          fresh.push({ ...segment, text });
+          overlapSource = `${overlapSource} ${text}`.trim();
+        }
+        if (!fresh.length) return;
+        liveSegmentsRef.current = [...liveSegmentsRef.current, ...fresh];
+        liveFinalRef.current = liveSegmentsRef.current.map((segment) => segment.text).join(' ').trim();
+        persistTranscript(
+          mergeTranscriptSegments(recordingBaselineRef.current, liveSegmentsRef.current),
+          meetingId
+        );
+      } catch (error) {
+        if (error instanceof GeminiCooldownError || (error instanceof GeminiHttpError && error.status === 429)) {
+          setLiveSpeechNotice('Kuota Gemini dibatasi — transkrip live AI dijeda sementara, rekaman tetap berjalan.');
+        } else {
+          console.warn('[ABBA] Potongan transkrip live Gemini gagal:', error instanceof Error ? error.name : 'Error');
+          if (isGeminiMediaInputError(error)
+            || (error instanceof GeminiHttpError && (error.status === 401 || error.status === 403 || error.status === 400))) {
+            liveFallbackActiveRef.current = false;
+          }
+        }
+      } finally {
+        processing = false;
+        if (pendingChunk && isCurrentRun() && geminiCooldownRemainingMs() <= 0) {
+          void processPendingChunk();
+        }
+      }
+    };
+    while (isCurrentRun()) {
       // Saat cooldown 429, tunggu sampai cooldown berakhir tanpa memanggil API
       // dan tanpa memperbarui status berulang setiap beberapa detik.
       const cooldownRemaining = geminiCooldownRemainingMs();
@@ -5251,43 +5345,14 @@ export default function App() {
       setLiveSpeechNotice('Live Caption memakai Gemini (potongan 10 detik).');
       const startedAt = recordingElapsedSeconds();
       const chunk = await captureLiveChunk(stream, LIVE_FALLBACK_CHUNK_MS);
-      if (!liveFallbackActiveRef.current) break;
-      if (!chunk || chunk.size < 2000) continue;
-      if (liveFallbackBusyRef.current) continue;
-      liveFallbackBusyRef.current = true;
-      try {
-        const segments = await transcribeInlineAudio(
-          apiKey,
-          await readBlobAsBase64(chunk, 'live-' + meetingId + '-' + startedAt + '.webm'),
-          chunk.type || 'audio/webm',
-          startedAt
-        );
-        if (!liveFallbackActiveRef.current || !segments.length) continue;
-        const known = new Set(liveSegmentsRef.current.map((segment) => segment.text.trim().toLowerCase()));
-        const fresh = segments.filter((segment) =>
-          segment.text.trim() && !known.has(segment.text.trim().toLowerCase()));
-        if (!fresh.length) continue;
-        liveSegmentsRef.current = [...liveSegmentsRef.current, ...fresh];
-        liveFinalRef.current = liveSegmentsRef.current.map((segment) => segment.text).join(' ').trim();
-        persistTranscript(
-          mergeTranscriptSegments(recordingBaselineRef.current, liveSegmentsRef.current),
-          meetingId
-        );
-      } catch (error) {
-        // 429 tidak menghentikan transkrip live dan tidak dicatat berulang:
-        // loop akan menunggu sisa cooldown di awal iterasi berikutnya.
-        if (error instanceof GeminiCooldownError || (error instanceof GeminiHttpError && error.status === 429)) {
-          continue;
-        }
-        console.warn('[ABBA] Potongan transkrip live Gemini gagal:', error instanceof Error ? error.name : 'Error');
-        if (isGeminiMediaInputError(error)
-          || (error instanceof GeminiHttpError && (error.status === 401 || error.status === 403 || error.status === 400))) {
-          liveFallbackActiveRef.current = false;
-          break;
-        }
-      } finally {
-        liveFallbackBusyRef.current = false;
+      if (!isCurrentRun()) break;
+      if (!chunk || chunk.size < 2000) {
+        await wait(300);
+        continue;
       }
+      // Batasi antrean preview; audio utama tetap utuh di MediaRecorder rekaman.
+      pendingChunk = { blob: chunk, startedAt };
+      void processPendingChunk();
     }
   };
 
@@ -5327,22 +5392,52 @@ export default function App() {
   };
 
   const startRecording = async () => {
-    if (!selectedMeeting || !auth) return;
+    const reportRecordingIssue = (message: string) => {
+      setRecordingError(message);
+      if (window.innerWidth <= 768) pushToast(message, 'warning');
+    };
+    if (!selectedMeeting) {
+      reportRecordingIssue('Pilih rapat terlebih dahulu sebelum mulai merekam.');
+      return;
+    }
+    if (!auth) {
+      reportRecordingIssue('Sesi akses belum siap. Muat ulang rapat lalu coba Rekam lagi.');
+      return;
+    }
     if (!navigator.mediaDevices?.getUserMedia) {
-      setRecordingError('Browser ini tidak mendukung perekaman audio.');
+      reportRecordingIssue(window.isSecureContext
+        ? 'Browser ini tidak mendukung akses mikrofon.'
+        : 'Akses mikrofon memerlukan koneksi aman (HTTPS). Buka aplikasi melalui HTTPS lalu coba lagi.');
+      return;
+    }
+    if (typeof MediaRecorder === 'undefined') {
+      reportRecordingIssue('Browser ini tidak mendukung perekaman audio. Perbarui Chrome/Android System WebView lalu coba lagi.');
       return;
     }
     // Klik ganda / sesi ganda tidak boleh meminta izin mikrofon dua kali.
-    if (recordingStartingRef.current || isRecording) return;
+    if (recordingStartingRef.current || isRecording) {
+      if (!isRecording) pushToast('Permintaan mulai rekaman sedang diproses.', 'info');
+      return;
+    }
     recordingStartingRef.current = true;
+    setRecordingError('');
+    let acquiredMicStream: MediaStream | null = null;
     try {
       const currentStream = mediaStreamRef.current;
       const reusableStream = currentStream && currentStream.getAudioTracks().some((track) => track.readyState === 'live')
         ? currentStream
         : null;
       if (!localSaveReady) {
-        setRecordingError('Aktifkan penyimpanan lokal terlebih dahulu.');
-        return;
+        if (isDirectoryPickerSupported()) {
+          reportRecordingIssue('Penyimpanan lokal belum disiapkan. Pilih folder output lalu tekan Rekam lagi.');
+          return;
+        }
+        setAutoLocalSaveEnabled(true);
+        try {
+          localStorage.setItem('abba_local_save_auto', '1');
+        } catch (error) {
+          console.warn('Preferensi penyimpanan lokal otomatis gagal disimpan:', error);
+        }
       }
       // Pastikan izin tulis folder benar-benar aktif dalam event klik user (sinkron).
       const folderHandle = activeDirHandleRef.current ?? outputFolderHandle;
@@ -5353,24 +5448,25 @@ export default function App() {
           try {
             const permission = await folderHandle.requestPermission({ mode: 'readwrite' });
             if (permission !== 'granted') {
-              setRecordingError('Izin tulis folder lokal tidak diberikan.');
+              reportRecordingIssue('Izin tulis folder lokal tidak diberikan. Periksa izin folder lalu coba Rekam lagi.');
               return;
             }
             activeDirHandleRef.current = folderHandle;
           } catch (error) {
             console.warn('Permintaan izin folder lokal gagal:', error);
-            setRecordingError('Izin tulis folder lokal tidak diberikan.');
+            reportRecordingIssue('Izin tulis folder lokal gagal. Periksa izin folder lalu coba Rekam lagi.');
             return;
           }
         }
       } else if (isDirectoryPickerSupported()) {
-        setRecordingError('Aktifkan penyimpanan lokal terlebih dahulu.');
+        reportRecordingIssue('Pilih folder output lokal sebelum mulai merekam.');
         return;
       }
       // Satu-satunya pemanggilan getUserMedia per sesi rekaman: mikrofon diperkuat.
       const micStream = reusableStream ?? await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
       });
+      acquiredMicStream = micStream;
       micPermissionRef.current = 'granted';
       setMicPermission('granted');
       const space = getSessionNamespace(auth);
@@ -5496,6 +5592,7 @@ export default function App() {
       setRecordingError('');
       setRecordingSeconds(0);
       setIsRecording(true);
+      pushToast('Rekaman dimulai. Pastikan mikrofon aktif.', 'success');
       // Screen Wake Lock: cegah layar sleep saat rapat panjang.
       void (async () => {
         try {
@@ -5543,11 +5640,33 @@ export default function App() {
       );
     } catch (error) {
       console.error('Perekaman gagal dimulai:', error);
-      if (error instanceof DOMException && (error.name === 'NotAllowedError' || error.name === 'SecurityError')) {
+      const errorName = error && typeof error === 'object' && 'name' in error
+        ? String(error.name)
+        : '';
+      if (errorName === 'NotAllowedError' || errorName === 'PermissionDeniedError') {
         micPermissionRef.current = 'denied';
         setMicPermission('denied');
       }
-      setRecordingError(error instanceof Error ? error.message : 'Mikrofon tidak dapat diakses.');
+      const message = errorName === 'NotAllowedError' || errorName === 'PermissionDeniedError'
+        ? 'Izin mikrofon ditolak. Izinkan mikrofon untuk ABBA di pengaturan Android/browser, lalu tekan Rekam lagi.'
+        : errorName === 'NotFoundError'
+          ? 'Mikrofon tidak ditemukan. Sambungkan atau pilih mikrofon yang tersedia lalu coba lagi.'
+          : errorName === 'NotReadableError'
+            ? 'Mikrofon sedang digunakan atau tidak dapat dibuka. Tutup aplikasi lain yang memakai mikrofon lalu coba lagi.'
+            : errorName === 'SecurityError'
+              ? 'Browser memblokir akses mikrofon. Pastikan aplikasi dibuka melalui HTTPS dan izinkan mikrofon.'
+              : 'Mikrofon gagal dibuka. Periksa izin dan koneksi mikrofon, lalu coba lagi.';
+      mediaRecorderRef.current = null;
+      mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+      acquiredMicStream?.getTracks().forEach((track) => track.stop());
+      systemStreamRef.current?.getTracks().forEach((track) => track.stop());
+      systemStreamRef.current = null;
+      if (mixerContextRef.current) {
+        void mixerContextRef.current.close().catch((closeError) => console.warn('Audio mixer gagal ditutup:', closeError));
+        mixerContextRef.current = null;
+      }
+      reportRecordingIssue(message);
       appendDiagnosticLog({
         level: 'error',
         module: 'Audio & Lokal',
@@ -6694,7 +6813,7 @@ export default function App() {
           </div>
         </nav>
 
-        <div className="content-container">
+        <div className={'content-container' + (selectedMeeting ? ' meeting-content-container' : '')}>
           <div className="detail-view">
             <div className="hero-session">
               <div className="hero-text">
@@ -7275,9 +7394,7 @@ export default function App() {
                         type="button"
                         className={'btn-rec-start' + guideTargetClass('meeting-record')}
                         onClick={() => void startRecording()}
-                        disabled={!localSaveReady}
-                        title={!localSaveReady ? 'Aktifkan penyimpanan lokal terlebih dahulu' : undefined}
-                        aria-disabled={!localSaveReady}
+                        title={t('startRecording')}
                       >
                         <Mic size={15} /> {t('startRecording')}
                       </button>
@@ -7576,7 +7693,7 @@ export default function App() {
                       <button
                         type="button"
                         className="btn-sparkle"
-                        onClick={() => reviewListRef.current?.scrollTo({ top: reviewListRef.current.scrollHeight })}
+                        onClick={() => scrollTranscriptToLatest()}
                         title={t('latestTranscript')}
                       >
                         <ArrowDown size={13} />
@@ -7604,7 +7721,7 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => reviewListRef.current?.scrollTo({ top: reviewListRef.current.scrollHeight, behavior: 'smooth' })}
+                      onClick={() => scrollTranscriptToLatest()}
                       title="Ke transkrip terbaru"
                       aria-label="Ke transkrip terbaru"
                     >
@@ -7699,7 +7816,7 @@ export default function App() {
                   )}
 
                   {transcriptMode === 'review' ? (
-                    <div className="transcript-review-list" ref={reviewListRef}>
+                    <div className="transcript-review-list" ref={reviewListRef} onScroll={handleTranscriptListScroll}>
                       {segments.length === 0 ? (
                         <div className="transcript-empty-state">{t('emptyTranscript')}</div>
                       ) : (
@@ -7737,13 +7854,15 @@ export default function App() {
                           )}
                           <button
                             type="button"
-                            className="transcript-save-correction"
+                            className="transcript-save-correction transcript-edit-trigger"
+                            aria-label={t('correctionLabel')}
+                            title={t('correctionLabel')}
                             onClick={() => {
                               setCorrectionSegmentId(segment.id);
                               setCorrectionDraft(segment.text);
                             }}
                           >
-                            {t('correctionLabel')}
+                            <span className="transcript-edit-trigger-label">{t('correctionLabel')}</span>
                           </button>
                         </div>
                           ))}
@@ -8890,9 +9009,8 @@ export default function App() {
                 type="button"
                 className="mac-dock-btn mac-dock-primary"
                 onClick={() => void startRecording()}
-                disabled={!localSaveReady}
                 aria-label={t('startRecording')}
-                title={!localSaveReady ? 'Aktifkan penyimpanan lokal terlebih dahulu' : t('startRecording')}
+                title={t('startRecording')}
               >
                 <Mic size={16} aria-hidden="true" /> <span className="mac-dock-label">{language === 'id' ? 'Rekam' : 'Record'}</span>
               </button>

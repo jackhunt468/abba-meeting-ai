@@ -7686,3 +7686,172 @@
     grid-template-columns: minmax(0, 1fr) !important;
   }
 }
+
+@media (max-width: 768px) {
+  .meeting-content-container {
+    padding: 6px 6px 0 !important;
+  }
+  .detail-view {
+    gap: 6px !important;
+  }
+  .grid-workspace.workspace-grid-2col,
+  .ws-col-left {
+    gap: 6px !important;
+  }
+  .detail-view .ws-col-left > .transcript-box {
+    min-height: 0 !important;
+    height: auto !important;
+    gap: 3px !important;
+    padding: 4px !important;
+    border-radius: 8px !important;
+    box-shadow: none !important;
+  }
+  .transcript-header {
+    gap: 4px !important;
+    margin: 0 !important;
+  }
+  .transcript-label,
+  .transcript-verification {
+    font-size: 11px !important;
+    line-height: 1.2 !important;
+  }
+  .transcript-mode-toggle button {
+    min-height: 30px !important;
+    padding: 3px 6px !important;
+    font-size: 11px !important;
+    line-height: 1.2 !important;
+  }
+  .transcript-live-status-strip {
+    display: none !important;
+  }
+  .android-transcript-quick {
+    gap: 3px !important;
+    margin: 0 0 2px !important;
+  }
+  .android-transcript-quick button {
+    min-height: 28px !important;
+  }
+  .moments-panel {
+    margin: 0 0 2px !important;
+  }
+  .moments-panel-head {
+    padding: 3px 6px !important;
+  }
+  .moments-list {
+    max-height: 14dvh !important;
+  }
+  .transcript-live-dock {
+    margin: 0 !important;
+    padding: 2px 1px !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+  }
+  .transcript-live-dock-label {
+    font-size: 0.58rem !important;
+  }
+  .transcript-live-text,
+  .transcript-segment-text {
+    font-size: clamp(0.875rem, min(3.6vw, 2.2dvh), 1.06rem) !important;
+    line-height: 1.32 !important;
+  }
+  .transcript-live-text {
+    max-height: 3.8em !important;
+    overflow: hidden !important;
+  }
+  .transcript-review-list {
+    min-height: min(200px, max(120px, calc(100dvh - 275px))) !important;
+    max-height: min(80dvh, calc(100dvh - 215px)) !important;
+    gap: 3px !important;
+    padding: 3px !important;
+    border-radius: 6px !important;
+    scrollbar-gutter: auto !important;
+  }
+  .transcript-segment {
+    gap: 2px 5px !important;
+    padding: 3px 4px !important;
+    border-radius: 5px !important;
+    line-height: 1.32 !important;
+  }
+  .transcript-segment-time,
+  .transcript-confidence,
+  .transcript-highlight-badge {
+    font-size: clamp(11px, min(1.7vw, 1.4dvh), 12px) !important;
+    line-height: 1.2 !important;
+  }
+  .ws-recent-list {
+    gap: 4px !important;
+  }
+  .ws-recent-list > li:nth-child(n + 4) {
+    display: none !important;
+  }
+  .ws-recent-card {
+    min-height: 38px !important;
+    padding: 4px 7px !important;
+    border-radius: 7px !important;
+    gap: 5px !important;
+  }
+  .ws-recent-main {
+    gap: 0 !important;
+  }
+  .ws-recent-title {
+    font-size: 12px !important;
+    line-height: 1.25 !important;
+  }
+  .ws-recent-meta {
+    font-size: 11px !important;
+    line-height: 1.2 !important;
+  }
+  .latest-badge {
+    padding: 2px 5px !important;
+    font-size: 10px !important;
+  }
+  .transcript-edit-trigger {
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    width: 30px !important;
+    height: 30px !important;
+    min-width: 30px !important;
+    min-height: 30px !important;
+    flex: 0 0 30px !important;
+    padding: 0 !important;
+    border: 1px solid rgba(148, 163, 184, 0.25) !important;
+    border-radius: 7px !important;
+    background: rgba(148, 163, 184, 0.08) !important;
+    color: #cbd5e1 !important;
+    font-size: 0 !important;
+  }
+  .transcript-edit-trigger::before {
+    content: '✎';
+    font-size: 16px;
+    line-height: 1;
+  }
+  .transcript-edit-trigger-label {
+    display: none !important;
+  }
+  .transcript-correction-panel {
+    gap: 4px !important;
+    margin-top: 3px !important;
+    padding: 6px !important;
+    border-radius: 6px !important;
+  }
+  .transcript-correction-panel label,
+  .transcript-correction-actions button {
+    font-size: 11px !important;
+    line-height: 1.25 !important;
+  }
+  .transcript-correction-panel input {
+    padding: 6px 8px !important;
+    font-size: 14px !important;
+    line-height: 1.3 !important;
+  }
+  .transcript-correction-actions {
+    gap: 4px !important;
+  }
+  .transcript-correction-actions button {
+    min-height: 30px !important;
+    padding: 4px 7px !important;
+  }
+}
