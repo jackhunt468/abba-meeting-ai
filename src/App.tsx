@@ -4557,6 +4557,8 @@ export default function App() {
   };
 
   const highlightedSegments = segments.filter((segment) => segment.isHighlight);
+  const latestLiveSegment = liveSegmentsRef.current[liveSegmentsRef.current.length - 1]?.text ?? '';
+  const liveTranscriptPreview = liveInterim || liveFinalPreview || latestLiveSegment;
   // Transkrip panjang dirender bertahap (250 segmen terakhir) agar UI tetap ringan.
   const visibleTranscriptSegments = segments.length > transcriptRenderLimit
     ? segments.slice(segments.length - transcriptRenderLimit)
@@ -4999,7 +5001,7 @@ export default function App() {
     }
   };
 
-  const stopLiveRecognition = () => {
+  const stopLiveRecognition = (finalize = false) => {
     const recognition = recognitionRef.current;
     recognitionRef.current = null;
     if (liveSilenceTimerRef.current !== null) {
@@ -5016,7 +5018,8 @@ export default function App() {
     setLiveInterim('');
     if (!recognition) return;
     try {
-      recognition.abort();
+      if (finalize) recognition.stop();
+      else recognition.abort();
     } catch (error) {
       console.warn('Penghentian transkrip live gagal:', error);
     }
@@ -5107,7 +5110,7 @@ export default function App() {
   }, [selectedMeetingId, isRecording]);
 
   const startLiveRecognition = () => {
-    if (!liveCaptionEnabledRef.current) return;
+    if (!liveCaptionEnabledRef.current && mobileFocusStateRef.current !== 'recording_focus') return;
     // Web Speech API meminta izin mikrofonnya sendiri. Jalankan hanya setelah
     // izin benar-benar 'granted' oleh satu getUserMedia sesi ini (tanpa dialog baru).
     if (micPermissionRef.current !== 'granted') {
@@ -5228,9 +5231,13 @@ export default function App() {
       }
       setIsLiveListening(false);
       // Browser memutus sesi secara berkala; restart cepat agar caption tidak bolong.
-      if (mediaRecorderRef.current?.state === 'recording' && liveCaptionEnabledRef.current && micPermissionRef.current === 'granted') {
+      if (mediaRecorderRef.current?.state === 'recording'
+        && (liveCaptionEnabledRef.current || mobileFocusStateRef.current === 'recording_focus')
+        && micPermissionRef.current === 'granted') {
         window.setTimeout(() => {
-          if (mediaRecorderRef.current?.state === 'recording' && liveCaptionEnabledRef.current && !recognitionRef.current) {
+          if (mediaRecorderRef.current?.state === 'recording'
+            && (liveCaptionEnabledRef.current || mobileFocusStateRef.current === 'recording_focus')
+            && !recognitionRef.current) {
             startLiveRecognition();
           }
         }, 50);
@@ -5405,7 +5412,7 @@ export default function App() {
         console.error('Sisa transkrip gagal disimpan saat menghentikan rekaman:', error);
         pushToast('Sisa transkrip gagal disimpan. Periksa Panel Log sebelum meninggalkan rapat.', 'warning');
       }
-      stopLiveRecognition();
+      stopLiveRecognition(true);
       if (partRotationTimerRef.current !== null) {
         window.clearTimeout(partRotationTimerRef.current);
         partRotationTimerRef.current = null;
@@ -5699,8 +5706,6 @@ export default function App() {
         liveFallbackTimerRef.current = null;
         if (recordingMeetingIdRef.current !== meetingId) return;
         if (liveFinalRef.current.trim()) return;
-        // Pengguna yang mematikan Live Caption tidak boleh dipaksa memakai Gemini.
-        if (LIVE_SPEECH_SUPPORTED && !liveCaptionEnabledRef.current) return;
         void runLiveFallback(stream, meetingId);
       }, LIVE_SPEECH_SUPPORTED ? LIVE_FALLBACK_DELAY_MS : 0);
       recordingIntervalRef.current = window.setInterval(
@@ -7810,18 +7815,18 @@ export default function App() {
                         : isRecording
                           ? (isLiveListening
                             ? 'LIVE — mendengarkan dan mengejar suara'
-                            : liveCaptionEnabled && LIVE_SPEECH_SUPPORTED
-                              ? 'LIVE — merekam, menunggu interim'
-                              : liveSpeechNotice.startsWith('Transkrip Gemini live aktif')
-                                ? 'LIVE — Gemini mengejar rekaman'
-                                : 'LIVE — caption real-time tidak aktif')
+                            : liveSpeechNotice.startsWith('Transkrip Gemini live aktif')
+                              ? 'LIVE — Gemini mengejar rekaman'
+                              : liveTranscriptPreview
+                                ? 'LIVE — segmen transkrip terbaru'
+                                : 'LIVE — merekam audio, menunggu transkrip')
                           : segments.length
                             ? segments.length + ' segmen · ' + highlightedSegments.length + ' ⭐ momen'
                             : 'Siaga — tekan Rekam di dock bawah'}
                     </span>
-                    {(liveInterim || liveFinalPreview) && (
+                    {liveTranscriptPreview && (
                       <span className="transcript-live-status-caption">
-                        {liveInterim ? tailText(liveInterim) : tailText(liveFinalPreview)}
+                        {tailText(liveTranscriptPreview)}
                       </span>
                     )}
                   </div>
@@ -7879,19 +7884,17 @@ export default function App() {
                             : 'LIVE AUDIO · STATUS TRANSKRIP DI BAWAH'}
                       </span>
                       <p
-                        className={`transcript-live-text ${(liveInterim || liveFinalPreview).trim() ? 'has-live-speech' : ''}`}
-                        title={liveInterim || liveFinalPreview}
+                        className={`transcript-live-text ${liveTranscriptPreview.trim() ? 'has-live-speech' : ''}`}
+                        title={liveTranscriptPreview}
                         aria-live="polite"
                       >
                         {liveInterim
                           ? <span className="transcript-live-interim">{liveInterim}</span>
-                          : liveFinalPreview
-                            ? <span className="transcript-live-final">{tailText(liveFinalPreview)}</span>
+                          : liveTranscriptPreview
+                            ? <span className="transcript-live-final">{tailText(liveTranscriptPreview)}</span>
                             : liveCaptionEnabled && LIVE_SPEECH_SUPPORTED
                               ? <span>{t('waitingSpeech')}</span>
-                              : <span>{liveSpeechNotice || (LIVE_SPEECH_SUPPORTED
-                                ? 'Live Caption dinonaktifkan.'
-                                : 'Menunggu transkrip live dari audio.')}</span>}
+                              : <span>{liveSpeechNotice || 'Merekam audio · menunggu segmen transkrip live.'}</span>}
                       </p>
                       {/* Jangan tampilkan peringatan merah saat Web Speech benar-benar mendengarkan. */}
                       {liveSpeechNotice && !isLiveListening && <span className="transcript-live-hint">{liveSpeechNotice}</span>}
