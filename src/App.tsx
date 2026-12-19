@@ -2871,8 +2871,9 @@ export default function App() {
   const [masterTokenDraft, setMasterTokenDraft] = useState('');
   const [tokenManagerError, setTokenManagerError] = useState('');
 
-     const [isRecording, setIsRecording] = useState(false);
-   const [recordingPart, setRecordingPart] = useState(1);
+  const [isRecording, setIsRecording] = useState(false);
+  const [mobileFocusState, setMobileFocusState] = useState<'idle' | 'recording_focus' | 'flushing_stop'>('idle');
+  const [recordingPart, setRecordingPart] = useState(1);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [recordingError, setRecordingError] = useState('');
   const [isSyncingAudio, setIsSyncingAudio] = useState(false);
@@ -3009,6 +3010,8 @@ export default function App() {
   const spectrumRef = useRef<HTMLDivElement | null>(null);
   const recordingIntervalRef = useRef<number | null>(null);
   const reviewListRef = useRef<HTMLDivElement | null>(null);
+  const correctionInputRef = useRef<HTMLInputElement | null>(null);
+  const resumeAutoScrollAfterCorrectionRef = useRef(true);
   const segmentRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const flashTimerRef = useRef<number | null>(null);
   // AbortController aktif untuk proses DATA INGEST agar tombol "Batal"
@@ -3028,6 +3031,8 @@ export default function App() {
   const transcriptAutoSaveTimerRef = useRef<number | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const recordingStartingRef = useRef(false);
+  const mobileFocusStateRef = useRef<'idle' | 'recording_focus' | 'flushing_stop'>('idle');
+  const stopFlushLockRef = useRef(false);
   const micPermissionRef = useRef<'unknown' | 'granted' | 'denied' | 'prompt'>('unknown');
   const liveCaptionEnabledRef = useRef(false);
   const recordingBaselineRef = useRef<TranscriptSegment[]>([]);
@@ -4610,14 +4615,38 @@ export default function App() {
     pushToast(name ? 'Pembicara "' + name + '" disimpan pada segmen ' + segment.timestamp + '.' : 'Label pembicara dihapus.', 'success');
   };
 
+  const closeCorrectionEditor = () => {
+    setCorrectionSegmentId(null);
+    setCorrectionDraft('');
+    if (resumeAutoScrollAfterCorrectionRef.current) {
+      window.setTimeout(() => scrollTranscriptToLatest(), 120);
+    } else {
+      shouldAutoScrollTranscriptRef.current = false;
+    }
+  };
+
+  const openCorrectionEditor = (segment: TranscriptSegment) => {
+    if (!correctionSegmentId) {
+      resumeAutoScrollAfterCorrectionRef.current = shouldAutoScrollTranscriptRef.current;
+    }
+    shouldAutoScrollTranscriptRef.current = false;
+    setCorrectionSegmentId(segment.id);
+    setCorrectionDraft(segment.text);
+    window.setTimeout(() => {
+      const input = correctionInputRef.current;
+      if (!input) return;
+      input.focus({ preventScroll: true });
+      input.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }, 120);
+  };
+
   const saveCorrection = () => {
     if (!correctionSegmentId) return;
     const nextSegments = segments.map((segment) => segment.id === correctionSegmentId
       ? { ...segment, text: correctionDraft.trim() || segment.text, isAmbiguous: false, confidence: 1 }
       : segment);
     persistTranscript(nextSegments);
-    setCorrectionSegmentId(null);
-    setCorrectionDraft('');
+    closeCorrectionEditor();
   };
 
   const markSegmentValid = () => {
@@ -4625,8 +4654,7 @@ export default function App() {
     persistTranscript(segments.map((segment) => segment.id === correctionSegmentId
       ? { ...segment, isAmbiguous: false, confidence: 1 }
       : segment));
-    setCorrectionSegmentId(null);
-    setCorrectionDraft('');
+    closeCorrectionEditor();
   };
 
   // AnalyserNode -> 20 batang equalizer (requestAnimationFrame, tanpa re-render React).
@@ -5357,38 +5385,64 @@ export default function App() {
   };
 
   const stopRecording = () => {
-    stopLiveFallback();
-    // Zero-gap: commit sisa ucapan sebelum mikrofon dimatikan.
-    flushInterimToHistory();
-    stopLiveRecognition();
-    if (partRotationTimerRef.current !== null) {
-      window.clearTimeout(partRotationTimerRef.current);
-      partRotationTimerRef.current = null;
+    if (stopFlushLockRef.current) return;
+    stopFlushLockRef.current = true;
+    mobileFocusStateRef.current = 'flushing_stop';
+    setMobileFocusState('flushing_stop');
+    setIsAndroidPanelSheetOpen(false);
+    try {
+      stopLiveFallback();
+      // Zero-gap: commit sisa ucapan sebelum mikrofon dimatikan.
+      try {
+        flushInterimToHistory();
+      } catch (error) {
+        console.error('Sisa transkrip gagal disimpan saat menghentikan rekaman:', error);
+        pushToast('Sisa transkrip gagal disimpan. Periksa Panel Log sebelum meninggalkan rapat.', 'warning');
+      }
+      stopLiveRecognition();
+      if (partRotationTimerRef.current !== null) {
+        window.clearTimeout(partRotationTimerRef.current);
+        partRotationTimerRef.current = null;
+      }
+      const recorder = mediaRecorderRef.current;
+      mediaRecorderRef.current = null;
+      if (recorder && recorder.state !== 'inactive') {
+        try {
+          recorder.stop();
+        } catch (error) {
+          console.error('Perekam audio gagal dihentikan dengan normal:', error);
+          pushToast('Perekam audio mengalami kendala saat berhenti. Periksa Panel Log.', 'warning');
+        }
+      }
+      systemStreamRef.current?.getTracks().forEach((track) => track.stop());
+      systemStreamRef.current = null;
+      if (mixerContextRef.current) {
+        const ctx = mixerContextRef.current;
+        mixerContextRef.current = null;
+        void ctx.close().catch(() => undefined);
+      }
+      mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+      stopMeter();
+      if (recordingIntervalRef.current !== null) {
+        window.clearInterval(recordingIntervalRef.current);
+        recordingIntervalRef.current = null;
+      }
+      if (transcriptAutoSaveTimerRef.current !== null) {
+        window.clearInterval(transcriptAutoSaveTimerRef.current);
+        transcriptAutoSaveTimerRef.current = null;
+      }
+      // Lepas wake lock.
+      try { wakeLockRef.current?.release?.(); } catch { /* ignore */ }
+      wakeLockRef.current = null;
+    } finally {
+      setIsRecording(false);
+      window.setTimeout(() => {
+        mobileFocusStateRef.current = 'idle';
+        setMobileFocusState('idle');
+        stopFlushLockRef.current = false;
+      }, 0);
     }
-    mediaRecorderRef.current?.stop();
-    mediaRecorderRef.current = null;
-    systemStreamRef.current?.getTracks().forEach((track) => track.stop());
-    systemStreamRef.current = null;
-    if (mixerContextRef.current) {
-      const ctx = mixerContextRef.current;
-      mixerContextRef.current = null;
-      void ctx.close().catch(() => undefined);
-    }
-    mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
-    mediaStreamRef.current = null;
-    stopMeter();
-    if (recordingIntervalRef.current !== null) {
-      window.clearInterval(recordingIntervalRef.current);
-      recordingIntervalRef.current = null;
-    }
-    if (transcriptAutoSaveTimerRef.current !== null) {
-      window.clearInterval(transcriptAutoSaveTimerRef.current);
-      transcriptAutoSaveTimerRef.current = null;
-    }
-    // Lepas wake lock.
-    try { wakeLockRef.current?.release?.(); } catch { /* ignore */ }
-    wakeLockRef.current = null;
-    setIsRecording(false);
   };
 
   const startRecording = async () => {
@@ -5396,6 +5450,10 @@ export default function App() {
       setRecordingError(message);
       if (window.innerWidth <= 768) pushToast(message, 'warning');
     };
+    if (stopFlushLockRef.current || mobileFocusStateRef.current === 'flushing_stop') {
+      pushToast('Transkrip sedang disimpan. Tunggu sebentar sebelum mulai merekam lagi.', 'info');
+      return;
+    }
     if (!selectedMeeting) {
       reportRecordingIssue('Pilih rapat terlebih dahulu sebelum mulai merekam.');
       return;
@@ -5592,6 +5650,9 @@ export default function App() {
       setRecordingError('');
       setRecordingSeconds(0);
       setIsRecording(true);
+      mobileFocusStateRef.current = 'recording_focus';
+      setMobileFocusState('recording_focus');
+      setIsAndroidPanelSheetOpen(false);
       pushToast('Rekaman dimulai. Pastikan mikrofon aktif.', 'success');
       // Screen Wake Lock: cegah layar sleep saat rapat panjang.
       void (async () => {
@@ -7253,7 +7314,7 @@ export default function App() {
 
       <div className="content-container">
         {selectedMeeting ? (
-          <div className={`detail-view android-panel-${androidPanel} ${!isOnline ? 'has-offline-banner' : ''}`}>
+          <div className={`detail-view android-panel-${androidPanel} mobile-focus-${mobileFocusState} ${!isOnline ? 'has-offline-banner' : ''}`}>
             {!isOnline && (
               <div className="offline-recording-banner" role="status" aria-live="polite">
                 {language === 'id'
@@ -7857,10 +7918,7 @@ export default function App() {
                             className="transcript-save-correction transcript-edit-trigger"
                             aria-label={t('correctionLabel')}
                             title={t('correctionLabel')}
-                            onClick={() => {
-                              setCorrectionSegmentId(segment.id);
-                              setCorrectionDraft(segment.text);
-                            }}
+                            onClick={() => openCorrectionEditor(segment)}
                           >
                             <span className="transcript-edit-trigger-label">{t('correctionLabel')}</span>
                           </button>
@@ -7873,9 +7931,17 @@ export default function App() {
                         <div className="transcript-correction-panel">
                           <label htmlFor="segment-correction">{t('correctionLabel')}</label>
                           <input
+                            ref={correctionInputRef}
                             id="segment-correction"
                             value={correctionDraft}
                             onChange={(event) => setCorrectionDraft(event.target.value)}
+                            onFocus={() => {
+                              shouldAutoScrollTranscriptRef.current = false;
+                              window.setTimeout(() => correctionInputRef.current?.scrollIntoView({
+                                block: 'center',
+                                behavior: 'smooth'
+                              }), 120);
+                            }}
                           />
                           <div className="transcript-correction-actions">
                             <button type="button" className="transcript-save-correction" onClick={saveCorrection}>
@@ -7884,7 +7950,7 @@ export default function App() {
                             <button type="button" className="transcript-mark-valid" onClick={markSegmentValid}>
                               {t('markValid')}
                             </button>
-                            <button type="button" onClick={() => setCorrectionSegmentId(null)}>{t('cancel')}</button>
+                            <button type="button" onClick={closeCorrectionEditor}>{t('cancel')}</button>
                           </div>
                         </div>
                       )}
@@ -9000,9 +9066,20 @@ export default function App() {
       {selectedMeeting && (
         <div className="mobile-action-dock no-print" role="toolbar" aria-label={language === 'id' ? 'Aksi rapat' : 'Meeting actions'}>
           <div className="mac-dock-actions">
-            {isRecording ? (
-              <button type="button" className="mac-dock-btn mac-dock-primary is-recording" onClick={stopRecording} aria-label={t('stopRecording')} title={t('stopRecording')}>
-                <Square size={16} aria-hidden="true" /> <span className="mac-dock-label">Stop</span>
+            {isRecording || mobileFocusState === 'flushing_stop' ? (
+              <button
+                type="button"
+                className="mac-dock-btn mac-dock-primary is-recording"
+                onClick={stopRecording}
+                disabled={mobileFocusState === 'flushing_stop'}
+                aria-busy={mobileFocusState === 'flushing_stop'}
+                aria-label={mobileFocusState === 'flushing_stop' ? 'Menyimpan transkrip' : t('stopRecording')}
+                title={mobileFocusState === 'flushing_stop' ? 'Menyimpan transkrip' : t('stopRecording')}
+              >
+                <Square size={16} aria-hidden="true" />
+                <span className="mac-dock-label">
+                  {mobileFocusState === 'flushing_stop' ? (language === 'id' ? 'Menyimpan…' : 'Saving…') : 'Stop'}
+                </span>
               </button>
             ) : (
               <button

@@ -7855,3 +7855,163 @@
     padding: 4px 7px !important;
   }
 }
+
+@media (max-width: 768px) {
+  .detail-view.mobile-focus-idle.android-panel-none .grid-workspace.workspace-grid-2col,
+  .detail-view.mobile-focus-idle.android-panel-recent .grid-workspace.workspace-grid-2col {
+    display: grid !important;
+    grid-template-columns: minmax(0, 1fr) !important;
+    grid-template-rows: minmax(0, 7fr) minmax(88px, 3fr) !important;
+    height: calc(100dvh - 220px) !important;
+    min-height: 260px !important;
+    max-height: calc(100dvh - 150px) !important;
+    overflow: hidden !important;
+    flex: 0 0 auto !important;
+  }
+  .detail-view.mobile-focus-idle.has-offline-banner.android-panel-none .grid-workspace.workspace-grid-2col,
+  .detail-view.mobile-focus-idle.has-offline-banner.android-panel-recent .grid-workspace.workspace-grid-2col {
+    height: calc(100dvh - 255px) !important;
+  }
+  .detail-view.mobile-focus-idle.android-panel-none .ws-col-left,
+  .detail-view.mobile-focus-idle.android-panel-recent .ws-col-left,
+  .detail-view.mobile-focus-idle.android-panel-none .ws-col-right.ws-detail-stack,
+  .detail-view.mobile-focus-idle.android-panel-recent .ws-col-right.ws-detail-stack {
+    width: 100% !important;
+    height: 100% !important;
+    min-height: 0 !important;
+    overflow: hidden !important;
+  }
+  .detail-view.mobile-focus-idle.android-panel-none .ws-col-right > .ws-recent-panel,
+  .detail-view.mobile-focus-idle.android-panel-recent .ws-col-right > .ws-recent-panel {
+    display: flex !important;
+    flex: 1 1 auto !important;
+    min-height: 0 !important;
+    height: 100% !important;
+    max-height: 100% !important;
+    overflow: hidden !important;
+    padding: 6px !important;
+    border: 1px solid rgba(167, 139, 250, 0.48) !important;
+    border-radius: 9px !important;
+    background: linear-gradient(155deg, rgba(35, 25, 61, 0.94), rgba(13, 16, 34, 0.98)) !important;
+  }
+  .detail-view.mobile-focus-idle.android-panel-none .ws-recent-list,
+  .detail-view.mobile-focus-idle.android-panel-recent .ws-recent-list {
+    min-height: 0 !important;
+    max-height: 100% !important;
+    flex: 1 1 auto !important;
+    overflow-y: auto !important;
+    overscroll-behavior: contain !important;
+  }
+  .detail-view.mobile-focus-idle.android-panel-none .ws-col-left > .transcript-box,
+  .detail-view.mobile-focus-idle.android-panel-recent .ws-col-left > .transcript-box,
+  .detail-view.mobile-focus-recording_focus .ws-col-left > .transcript-box,
+  .detail-view.mobile-focus-flushing_stop .ws-col-left > .transcript-box {
+    display: flex !important;
+    flex: 1 1 auto !important;
+    width: 100% !important;
+    height: 100% !important;
+    min-height: 0 !important;
+    overflow: hidden !important;
+    border: 1px solid rgba(56, 189, 248, 0.62) !important;
+    background: linear-gradient(160deg, rgba(7, 37, 54, 0.98), rgba(5, 15, 30, 0.99)) !important;
+  }
+  .detail-view.mobile-focus-idle.android-panel-none .transcript-review-list,
+  .detail-view.mobile-focus-idle.android-panel-recent .transcript-review-list,
+  .detail-view.mobile-focus-recording_focus .transcript-review-list,
+  .detail-view.mobile-focus-flushing_stop .transcript-review-list {
+    flex: 1 1 auto !important;
+    height: 100% !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow-y: auto !important;
+    overscroll-behavior: contain !important;
+    scroll-padding-bottom: 45vh !important;
+  }
+  .detail-view.mobile-focus-idle.android-panel-none .transcript-live-text,
+  .detail-view.mobile-focus-idle.android-panel-none .transcript-segment-text,
+  .detail-view.mobile-focus-idle.android-panel-recent .transcript-live-text,
+  .detail-view.mobile-focus-idle.android-panel-recent .transcript-segment-text,
+  .detail-view.mobile-focus-recording_focus .transcript-live-text,
+  .detail-view.mobile-focus-recording_focus .transcript-segment-text,
+  .detail-view.mobile-focus-flushing_stop .transcript-live-text,
+  .detail-view.mobile-focus-flushing_stop .transcript-segment-text {
+    font-size: clamp(12.5px, min(3.2vw, 2dvh), 13.5px) !important;
+    line-height: 1.28 !important;
+  }
+  .detail-view.mobile-focus-idle.android-panel-none .transcript-live-text,
+  .detail-view.mobile-focus-idle.android-panel-recent .transcript-live-text,
+  .detail-view.mobile-focus-recording_focus .transcript-live-text,
+  .detail-view.mobile-focus-flushing_stop .transcript-live-text {
+    max-height: 4.4em !important;
+    overflow-y: auto !important;
+    overscroll-behavior: contain !important;
+  }
+  .detail-view.mobile-focus-idle.android-panel-none .ws-recent-panel,
+  .detail-view.mobile-focus-idle.android-panel-recent .ws-recent-panel {
+    border-color: rgba(167, 139, 250, 0.48) !important;
+  }
+  .detail-view.mobile-focus-recording_focus .grid-workspace.workspace-grid-2col,
+  .detail-view.mobile-focus-flushing_stop .grid-workspace.workspace-grid-2col {
+    display: flex !important;
+    flex-direction: row !important;
+    height: calc(100dvh - 220px) !important;
+    min-height: 250px !important;
+    max-height: calc(100dvh - 150px) !important;
+    overflow: hidden !important;
+  }
+  .detail-view.mobile-focus-recording_focus.has-offline-banner .grid-workspace.workspace-grid-2col,
+  .detail-view.mobile-focus-flushing_stop.has-offline-banner .grid-workspace.workspace-grid-2col {
+    height: calc(100dvh - 255px) !important;
+  }
+  .detail-view.mobile-focus-recording_focus .ws-col-left,
+  .detail-view.mobile-focus-flushing_stop .ws-col-left {
+    display: flex !important;
+    flex: 1 1 100% !important;
+    width: 100% !important;
+    height: 100% !important;
+    min-height: 0 !important;
+    overflow: hidden !important;
+  }
+  .detail-view.mobile-focus-recording_focus .ws-col-right,
+  .detail-view.mobile-focus-flushing_stop .ws-col-right,
+  .detail-view.mobile-focus-recording_focus .android-panel-trigger,
+  .detail-view.mobile-focus-flushing_stop .android-panel-trigger,
+  .detail-view.mobile-focus-recording_focus .mobile-panel-sheet,
+  .detail-view.mobile-focus-flushing_stop .mobile-panel-sheet,
+  .detail-view.mobile-focus-recording_focus .android-transcript-quick,
+  .detail-view.mobile-focus-flushing_stop .android-transcript-quick,
+  .detail-view.mobile-focus-recording_focus .moments-panel,
+  .detail-view.mobile-focus-flushing_stop .moments-panel,
+  .detail-view.mobile-focus-recording_focus .transcript-actions,
+  .detail-view.mobile-focus-flushing_stop .transcript-actions,
+  .detail-view.mobile-focus-recording_focus .ws-col-left > .recorder-box,
+  .detail-view.mobile-focus-flushing_stop .ws-col-left > .recorder-box,
+  .detail-view.mobile-focus-recording_focus .ws-col-left > .upload-material-box,
+  .detail-view.mobile-focus-flushing_stop .ws-col-left > .upload-material-box {
+    display: none !important;
+  }
+  .transcript-correction-panel {
+    scroll-margin-bottom: 40vh !important;
+  }
+  .transcript-correction-panel input {
+    scroll-margin-bottom: 40vh !important;
+  }
+  .mobile-action-dock .mac-dock-btn:disabled {
+    opacity: 0.72 !important;
+    cursor: wait !important;
+  }
+}
+
+@media (max-width: 768px) and (orientation: landscape) {
+  .detail-view.mobile-focus-idle.android-panel-none .grid-workspace.workspace-grid-2col,
+  .detail-view.mobile-focus-idle.android-panel-recent .grid-workspace.workspace-grid-2col {
+    grid-template-columns: minmax(0, 1.8fr) minmax(160px, 1fr) !important;
+    grid-template-rows: minmax(0, 1fr) !important;
+    height: calc(100dvh - 145px) !important;
+    min-height: 160px !important;
+  }
+  .detail-view.mobile-focus-idle.has-offline-banner.android-panel-none .grid-workspace.workspace-grid-2col,
+  .detail-view.mobile-focus-idle.has-offline-banner.android-panel-recent .grid-workspace.workspace-grid-2col {
+    height: calc(100dvh - 180px) !important;
+  }
+}
