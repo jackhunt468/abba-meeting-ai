@@ -2950,8 +2950,10 @@ export default function App() {
   const isCompactCollapsed = (key: string) => Boolean(compactPanels[key]);
   // Panel khusus Android (<=768px): 'none' = fokus Live Transcript; panel lain dibuka satu per satu.
   const [androidPanel, setAndroidPanel] = useState<'none' | 'recorder' | 'upload' | 'brief' | 'recent'>('none');
+  const [isAndroidPanelSheetOpen, setIsAndroidPanelSheetOpen] = useState(false);
   const openAndroidPanel = (panel: 'none' | 'recorder' | 'upload' | 'brief' | 'recent') => {
     setAndroidPanel(panel);
+    setIsAndroidPanelSheetOpen(false);
     if (panel === 'none') return;
     if (panel === 'upload') {
       setIsUploadOpen(true);
@@ -7167,6 +7169,15 @@ export default function App() {
                 <span className={'top-status-chip top-status-timer' + (isRecording ? ' is-live' : '')}>
                   <Clock size={12} aria-hidden="true" /> {formatAudioTimestamp(recordingSeconds)}
                 </span>
+                <button
+                  type="button"
+                  className="android-panel-trigger"
+                  aria-expanded={isAndroidPanelSheetOpen}
+                  aria-controls="mobile-panel-sheet"
+                  onClick={() => setIsAndroidPanelSheetOpen((open) => !open)}
+                >
+                  Panel
+                </button>
                 <span className="top-status-chip">
                   Part {recordingPart} • Auto-save 15 mnt
                 </span>
@@ -7179,62 +7190,33 @@ export default function App() {
               </div>
             </header>
 
-            <div className="android-panel-bar no-print" role="tablist" aria-label="Panel ruang rapat Android">
+            <div className={`mobile-panel-sheet no-print${isAndroidPanelSheetOpen ? ' is-open' : ''}`} aria-hidden={!isAndroidPanelSheetOpen}>
               <button
                 type="button"
-                role="tab"
-                aria-selected={androidPanel === 'none'}
-                className={'android-panel-btn' + (androidPanel === 'none' ? ' is-active' : '')}
-                onClick={() => openAndroidPanel('none')}
-                title="Live Transcript"
-                aria-label="Live Transcript"
-              >
-                <FileText size={17} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={androidPanel === 'recorder'}
-                className={'android-panel-btn' + (androidPanel === 'recorder' ? ' is-active' : '')}
-                onClick={() => openAndroidPanel(androidPanel === 'recorder' ? 'none' : 'recorder')}
-                title="Voice Stream"
-                aria-label="Voice Stream"
-              >
-                <Mic size={17} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={androidPanel === 'upload'}
-                className={'android-panel-btn' + (androidPanel === 'upload' ? ' is-active' : '')}
-                onClick={() => openAndroidPanel(androidPanel === 'upload' ? 'none' : 'upload')}
-                title="Impor Materi"
-                aria-label="Impor Materi"
-              >
-                <Upload size={17} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={androidPanel === 'brief'}
-                className={'android-panel-btn' + (androidPanel === 'brief' ? ' is-active' : '')}
-                onClick={() => openAndroidPanel(androidPanel === 'brief' ? 'none' : 'brief')}
-                title="Intelligence Brief"
-                aria-label="Intelligence Brief"
-              >
-                <Sparkles size={17} aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={androidPanel === 'recent'}
-                className={'android-panel-btn' + (androidPanel === 'recent' ? ' is-active' : '')}
-                onClick={() => openAndroidPanel(androidPanel === 'recent' ? 'none' : 'recent')}
-                title="Riwayat Rapat"
-                aria-label="Riwayat Rapat"
-              >
-                <Archive size={17} aria-hidden="true" />
-              </button>
+                className="mobile-panel-backdrop"
+                tabIndex={isAndroidPanelSheetOpen ? 0 : -1}
+                aria-label="Tutup Panel"
+                onClick={() => setIsAndroidPanelSheetOpen(false)}
+              />
+              <section id="mobile-panel-sheet" className="mobile-panel-sheet-content" role="dialog" aria-modal="true" aria-label="Panel">
+                <div className="mobile-panel-sheet-head">
+                  <strong>Panel</strong>
+                  <button type="button" className="mobile-panel-sheet-close" onClick={() => setIsAndroidPanelSheetOpen(false)} aria-label="Tutup Panel">
+                    ×
+                  </button>
+                </div>
+                <div className="mobile-panel-sheet-actions">
+                  <button type="button" onClick={() => openAndroidPanel('upload')}><Upload size={17} aria-hidden="true" /> Upload</button>
+                  <button type="button" onClick={() => openAndroidPanel('brief')}><Sparkles size={17} aria-hidden="true" /> Brief</button>
+                  <button type="button" onClick={() => openAndroidPanel('recent')}><Archive size={17} aria-hidden="true" /> Riwayat</button>
+                  <button
+                    type="button"
+                    onClick={() => { setIsAndroidPanelSheetOpen(false); void handleSyncCloud(); }}
+                  >
+                    <RefreshCw size={17} aria-hidden="true" /> Sync
+                  </button>
+                </div>
+              </section>
             </div>
 
             <div className="grid-workspace workspace-grid-2col">
@@ -8896,67 +8878,43 @@ export default function App() {
         </div>
       )}
 
-      <div className="mobile-action-dock no-print" role="toolbar" aria-label={language === 'id' ? 'Panel kontrol utama melayang' : 'Floating main control bar'}>
-        <div className="mac-dock-status" role="status" aria-live="polite">
-          <span className={'live-dot' + (isRecording ? ' is-active' : '')} aria-hidden="true" />
-          <span className="mac-dock-status-text">
-            {isRecording
-              ? (language === 'id' ? 'Sedang merekam' : 'Recording')
-              : selectedMeeting
-                ? (language === 'id' ? 'Siaga merekam' : 'Ready to record')
-                : 'Command Center'}
-          </span>
-          <span className={'mac-dock-timer' + (isRecording ? ' is-recording' : '')}>{formatAudioTimestamp(recordingSeconds)}</span>
-          {isRecording && <span className="mac-dock-part">Part {recordingPart}</span>}
-          <span className="mac-dock-version" title={'Versi aplikasi ' + APP_BUILD_VERSION}>{APP_BUILD_VERSION}</span>
-        </div>
-        <div className="mac-dock-actions">
-          {selectedMeeting ? (
-            <>
-              {isRecording ? (
-                <button type="button" className="mac-dock-btn mac-dock-primary is-recording" onClick={stopRecording} aria-label={t('stopRecording')} title={t('stopRecording')}>
-                  <Square size={16} aria-hidden="true" /> <span className="mac-dock-label">Stop</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="mac-dock-btn mac-dock-primary"
-                  onClick={() => void startRecording()}
-                  disabled={!localSaveReady}
-                  aria-label={t('startRecording')}
-                  title={!localSaveReady ? 'Aktifkan penyimpanan lokal terlebih dahulu' : t('startRecording')}
-                >
-                  <Mic size={16} aria-hidden="true" /> <span className="mac-dock-label">{language === 'id' ? 'Rekam' : 'Record'}</span>
-                </button>
-              )}
+      {selectedMeeting && (
+        <div className="mobile-action-dock no-print" role="toolbar" aria-label={language === 'id' ? 'Aksi rapat' : 'Meeting actions'}>
+          <div className="mac-dock-actions">
+            {isRecording ? (
+              <button type="button" className="mac-dock-btn mac-dock-primary is-recording" onClick={stopRecording} aria-label={t('stopRecording')} title={t('stopRecording')}>
+                <Square size={16} aria-hidden="true" /> <span className="mac-dock-label">Stop</span>
+              </button>
+            ) : (
               <button
                 type="button"
-                className="mac-dock-btn"
-                onClick={markMoment}
-                disabled={!segments.length}
-                aria-label={language === 'id' ? 'Tandai momen' : 'Mark moment'}
-                title="Tandai segmen terbaru sebagai momen penting (⭐) agar diprioritaskan di Intelligence Brief"
+                className="mac-dock-btn mac-dock-primary"
+                onClick={() => void startRecording()}
+                disabled={!localSaveReady}
+                aria-label={t('startRecording')}
+                title={!localSaveReady ? 'Aktifkan penyimpanan lokal terlebih dahulu' : t('startRecording')}
               >
-                <span className="mac-dock-symbol" aria-hidden="true">⭐</span> <span className="mac-dock-label">{language === 'id' ? 'Momen' : 'Moment'}</span>
+                <Mic size={16} aria-hidden="true" /> <span className="mac-dock-label">{language === 'id' ? 'Rekam' : 'Record'}</span>
               </button>
-            </>
-          ) : (
-            <button type="button" className="mac-dock-btn mac-dock-primary" onClick={openCreateMeetingModal} aria-label={t('newMeeting')} title={t('newMeeting')}>
-              <Plus size={15} aria-hidden="true" /> <span className="mac-dock-label">{t('newMeeting')}</span>
+            )}
+            <button
+              type="button"
+              className="mac-dock-btn"
+              onClick={markMoment}
+              disabled={!segments.length}
+              aria-label={language === 'id' ? 'Tandai momen' : 'Mark moment'}
+              title="Tandai segmen terbaru sebagai momen penting (⭐) agar diprioritaskan di Intelligence Brief"
+            >
+              <span className="mac-dock-symbol" aria-hidden="true">⭐</span> <span className="mac-dock-label">{language === 'id' ? 'Momen' : 'Moment'}</span>
             </button>
-          )}
-          <button type="button" className="mac-dock-btn" onClick={() => void handleSyncCloud()} title="Sinkronkan Cloud" aria-label="Sinkronkan Cloud">
-            <RefreshCw size={16} className="mac-dock-icon" aria-hidden="true" />
-            <span className="mac-dock-label">Sync</span>
-            {syncQueueCount > 0 && <span className="mac-dock-badge">{syncQueueCount}</span>}
-          </button>
-          <button type="button" className="mac-dock-btn" onClick={() => setShowLogPanel(true)} title="Buka Panel Log Error terpusat" aria-label="Buka Panel Log Error terpusat" aria-haspopup="dialog">
-            <AlertTriangle size={15} aria-hidden="true" />
-            <span className="mac-dock-label">Log</span>
-            {errorLogCount > 0 && <span className="mac-dock-badge">{errorLogCount}</span>}
-          </button>
+            <button type="button" className="mac-dock-btn" onClick={() => setShowLogPanel(true)} title="Buka Panel Log Error terpusat" aria-label="Buka Panel Log Error terpusat" aria-haspopup="dialog">
+              <AlertTriangle size={15} aria-hidden="true" />
+              <span className="mac-dock-label">Log</span>
+              {errorLogCount > 0 && <span className="mac-dock-badge">{errorLogCount}</span>}
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       {toasts.length > 0 && (
         <div className="toast-stack" aria-hidden="false">
