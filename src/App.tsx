@@ -2970,6 +2970,7 @@ export default function App() {
   const geminiKeysRef = useRef<GeminiKeyEntry[]>([]);
   const [syncErrorDetail, setSyncErrorDetail] = useState<string | null>(() => getSyncErrorDetail());
   const [liveInterim, setLiveInterim] = useState('');
+  const [liveFinalPreview, setLiveFinalPreview] = useState('');
   const [isLiveListening, setIsLiveListening] = useState(false);
   const [installAvailable, setInstallAvailable] = useState(false);
   const [liveCaptionEnabled, setLiveCaptionEnabled] = useState<boolean>(() => {
@@ -3011,6 +3012,7 @@ export default function App() {
   const recordingIntervalRef = useRef<number | null>(null);
   const reviewListRef = useRef<HTMLDivElement | null>(null);
   const correctionInputRef = useRef<HTMLInputElement | null>(null);
+  const mobileHistoryCorrectionInputRef = useRef<HTMLInputElement | null>(null);
   const resumeAutoScrollAfterCorrectionRef = useRef(true);
   const segmentRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const flashTimerRef = useRef<number | null>(null);
@@ -4625,7 +4627,7 @@ export default function App() {
     }
   };
 
-  const openCorrectionEditor = (segment: TranscriptSegment) => {
+  const openCorrectionEditor = (segment: TranscriptSegment, inMobileHistory = false) => {
     if (!correctionSegmentId) {
       resumeAutoScrollAfterCorrectionRef.current = shouldAutoScrollTranscriptRef.current;
     }
@@ -4633,7 +4635,9 @@ export default function App() {
     setCorrectionSegmentId(segment.id);
     setCorrectionDraft(segment.text);
     window.setTimeout(() => {
-      const input = correctionInputRef.current;
+      const input = inMobileHistory
+        ? mobileHistoryCorrectionInputRef.current
+        : correctionInputRef.current;
       if (!input) return;
       input.focus({ preventScroll: true });
       input.scrollIntoView({ block: 'center', behavior: 'smooth' });
@@ -5055,6 +5059,7 @@ export default function App() {
     const segment = createTranscriptSegment(clean, formatAudioTimestamp(seconds), 0.92);
     liveSegmentsRef.current = [...liveSegmentsRef.current, segment];
     liveFinalRef.current = liveSegmentsRef.current.map((item) => item.text).join(' ').trim();
+    setLiveFinalPreview(clean);
     if (fromInterim) liveChunkPrefixRef.current = segment.text;
     persistTranscript(
       mergeTranscriptSegments(recordingBaselineRef.current, liveSegmentsRef.current),
@@ -5311,7 +5316,7 @@ export default function App() {
       liveFallbackActiveRef.current
       && liveFallbackRunIdRef.current === runId
       && recordingMeetingIdRef.current === meetingId;
-    setLiveSpeechNotice('Live Caption memakai Gemini (potongan 10 detik).');
+    setLiveSpeechNotice('Transkrip Gemini live aktif (potongan audio).');
     let pendingChunk: { blob: Blob; startedAt: number } | null = null;
     let processing = false;
     const processPendingChunk = async () => {
@@ -5340,6 +5345,7 @@ export default function App() {
         if (!fresh.length) return;
         liveSegmentsRef.current = [...liveSegmentsRef.current, ...fresh];
         liveFinalRef.current = liveSegmentsRef.current.map((segment) => segment.text).join(' ').trim();
+        setLiveFinalPreview(fresh.map((segment) => segment.text).join(' '));
         persistTranscript(
           mergeTranscriptSegments(recordingBaselineRef.current, liveSegmentsRef.current),
           meetingId
@@ -5370,7 +5376,7 @@ export default function App() {
         await wait(cooldownRemaining);
         continue;
       }
-      setLiveSpeechNotice('Live Caption memakai Gemini (potongan 10 detik).');
+      setLiveSpeechNotice('Transkrip Gemini live aktif (potongan audio).');
       const startedAt = recordingElapsedSeconds();
       const chunk = await captureLiveChunk(stream, LIVE_FALLBACK_CHUNK_MS);
       if (!isCurrentRun()) break;
@@ -5534,6 +5540,9 @@ export default function App() {
       recordingBaselineRef.current = segments;
       liveSegmentsRef.current = [];
       liveFinalRef.current = '';
+      setLiveFinalPreview('');
+      setLiveInterim('');
+      setLiveSpeechNotice('');
       liveUtteranceStartRef.current = null;
       lastFlushedTextRef.current = '';
       liveInterimRef.current = '';
@@ -5683,9 +5692,8 @@ export default function App() {
       }, 120000);
       startMeter(stream);
       startLiveRecognition();
-      // Watchdog hybrid: bila tidak ada teks live dalam 10 detik pertama
-      // (WebView tanpa SpeechRecognition atau hening), potongan audio dikirim
-      // ke Gemini agar transkrip tetap mengalir.
+      // WebView tanpa SpeechRecognition langsung memakai potongan Gemini live;
+      // browser lain menunggu watchdog agar tidak menggandakan transkripsi.
       stopLiveFallback();
       liveFallbackTimerRef.current = window.setTimeout(() => {
         liveFallbackTimerRef.current = null;
@@ -5694,7 +5702,7 @@ export default function App() {
         // Pengguna yang mematikan Live Caption tidak boleh dipaksa memakai Gemini.
         if (LIVE_SPEECH_SUPPORTED && !liveCaptionEnabledRef.current) return;
         void runLiveFallback(stream, meetingId);
-      }, LIVE_FALLBACK_DELAY_MS);
+      }, LIVE_SPEECH_SUPPORTED ? LIVE_FALLBACK_DELAY_MS : 0);
       recordingIntervalRef.current = window.setInterval(
         () => setRecordingSeconds((seconds) => seconds + 1),
         1000
@@ -7116,7 +7124,7 @@ export default function App() {
     activeGuideStep?.target === target ? ' guide-highlight' : '';
 
   return (
-    <div className="modern-root app-shell">
+    <div className={`modern-root app-shell mobile-focus-${mobileFocusState}`}>
       <div className="glow-mesh" aria-hidden="true" />
 
       <nav className="capsule-nav no-print">
@@ -7314,7 +7322,7 @@ export default function App() {
 
       <div className="content-container">
         {selectedMeeting ? (
-          <div className={`detail-view android-panel-${androidPanel} mobile-focus-${mobileFocusState} ${!isOnline ? 'has-offline-banner' : ''}`}>
+          <div className={`detail-view android-panel-${androidPanel} mobile-focus-${mobileFocusState} ${correctionSegmentId ? 'has-mobile-focus-correction' : ''} ${!isOnline ? 'has-offline-banner' : ''}`}>
             {!isOnline && (
               <div className="offline-recording-banner" role="status" aria-live="polite">
                 {language === 'id'
@@ -7703,7 +7711,11 @@ export default function App() {
                 <div className={'transcript-box ws-transcript-fill' + guideTargetClass('meeting-transcript')}>
                   <div className="transcript-header">
                     <div className="transcript-heading">
-                      <span className="transcript-label"><FileText size={15} /> {t('transcript')}</span>
+                      <span className="transcript-label">
+                        <FileText size={15} />
+                        <span className="transcript-label-default">{t('transcript')}</span>
+                        <span className="transcript-label-live">Live Transcript</span>
+                      </span>
                       <span className={`transcript-verification ${ambiguousSegments.length ? 'has-ambiguity' : segments.length ? '' : 'is-pending'}`}>
                         {segments.length ? t('verifyTranscript') : t('pendingTranscript')}
                       </span>
@@ -7793,15 +7805,23 @@ export default function App() {
                   <div className="transcript-live-status-strip" role="status" aria-live="polite">
                     <span className={'live-dot' + (isRecording || isLiveListening ? ' is-active' : '')} aria-hidden="true" />
                     <span className="transcript-live-status-main">
-                      {isRecording
-                        ? (isLiveListening ? 'LIVE — mendengarkan' : 'LIVE — merekam')
-                        : segments.length
-                          ? segments.length + ' segmen · ' + highlightedSegments.length + ' ⭐ momen'
-                          : 'Siaga — tekan Rekam di dock bawah'}
+                      {mobileFocusState === 'flushing_stop'
+                        ? 'MENYIMPAN TRANSKRIP'
+                        : isRecording
+                          ? (isLiveListening
+                            ? 'LIVE — mendengarkan dan mengejar suara'
+                            : liveCaptionEnabled && LIVE_SPEECH_SUPPORTED
+                              ? 'LIVE — merekam, menunggu interim'
+                              : liveSpeechNotice.startsWith('Transkrip Gemini live aktif')
+                                ? 'LIVE — Gemini mengejar rekaman'
+                                : 'LIVE — caption real-time tidak aktif')
+                          : segments.length
+                            ? segments.length + ' segmen · ' + highlightedSegments.length + ' ⭐ momen'
+                            : 'Siaga — tekan Rekam di dock bawah'}
                     </span>
-                    {(liveInterim || segments.length > 0) && (
+                    {(liveInterim || liveFinalPreview) && (
                       <span className="transcript-live-status-caption">
-                        {liveInterim ? tailText(liveInterim) : segments.length > 0 ? tailText(segments[segments.length - 1].text) : ''}
+                        {liveInterim ? tailText(liveInterim) : tailText(liveFinalPreview)}
                       </span>
                     )}
                   </div>
@@ -7851,21 +7871,28 @@ export default function App() {
                       <span className="transcript-live-dock-label">
                         <span className="live-dot is-active" />
                         {liveCaptionEnabled && LIVE_SPEECH_SUPPORTED
-                          ? 'LIVE SPEECH • MENDENGARKAN...'
-                          : 'SPEKTRUM AKTIF · transkripsi Gemini setelah stop'}
+                          ? (isLiveListening
+                            ? 'LIVE CAPTION · MENGIKUTI SUARA'
+                            : 'LIVE CAPTION · MENUNGGU SUARA')
+                          : liveSpeechNotice.startsWith('Transkrip Gemini live aktif')
+                            ? 'GEMINI LIVE · MEMPROSES AUDIO'
+                            : 'LIVE AUDIO · STATUS TRANSKRIP DI BAWAH'}
                       </span>
-                      {liveCaptionEnabled && LIVE_SPEECH_SUPPORTED && (
-                        <p
-                          className={`transcript-live-text ${(liveInterim || segments[segments.length - 1]?.text || '').trim() ? 'has-live-speech' : ''}`}
-                          title={liveInterim || segments[segments.length - 1]?.text || ''}
-                        >
-                          {liveInterim
-                            ? <span className="transcript-live-interim">{tailText(liveInterim)}</span>
-                            : segments.length > 0
-                              ? <span className="transcript-live-final">{tailText(segments[segments.length - 1].text)}</span>
-                              : <span>{t('waitingSpeech')}</span>}
-                        </p>
-                      )}
+                      <p
+                        className={`transcript-live-text ${(liveInterim || liveFinalPreview).trim() ? 'has-live-speech' : ''}`}
+                        title={liveInterim || liveFinalPreview}
+                        aria-live="polite"
+                      >
+                        {liveInterim
+                          ? <span className="transcript-live-interim">{liveInterim}</span>
+                          : liveFinalPreview
+                            ? <span className="transcript-live-final">{tailText(liveFinalPreview)}</span>
+                            : liveCaptionEnabled && LIVE_SPEECH_SUPPORTED
+                              ? <span>{t('waitingSpeech')}</span>
+                              : <span>{liveSpeechNotice || (LIVE_SPEECH_SUPPORTED
+                                ? 'Live Caption dinonaktifkan.'
+                                : 'Menunggu transkrip live dari audio.')}</span>}
+                      </p>
                       {/* Jangan tampilkan peringatan merah saat Web Speech benar-benar mendengarkan. */}
                       {liveSpeechNotice && !isLiveListening && <span className="transcript-live-hint">{liveSpeechNotice}</span>}
                       {liveCaptionEnabled && !LIVE_SPEECH_SUPPORTED && (
@@ -7994,6 +8021,64 @@ export default function App() {
               </div>
 
               <div className="workspace-column ws-col-right ws-detail-stack">
+                <section className="mobile-focus-history-panel" aria-label="Riwayat transkrip terbaru">
+                  <header className="mobile-focus-history-head">
+                    <h3>Riwayat</h3>
+                    <span>{Math.min(3, segments.length)} / 3</span>
+                  </header>
+                  <div className="mobile-focus-history-list">
+                    {segments.length === 0 ? (
+                      <p className="mobile-focus-history-empty">
+                        {mobileFocusState === 'flushing_stop'
+                          ? 'Menyimpan sisa ucapan…'
+                          : isRecording
+                            ? 'Segmen tersimpan setelah jeda bicara.'
+                            : t('emptyTranscript')}
+                      </p>
+                    ) : segments.slice(-3).map((segment) => (
+                      <article className="mobile-focus-history-entry" key={segment.id}>
+                        <span className="transcript-segment-time">{segment.timestamp}</span>
+                        <span className="transcript-segment-text">{segment.text}</span>
+                        <button
+                          type="button"
+                          className="transcript-save-correction transcript-edit-trigger"
+                          aria-label={`${t('correctionLabel')} ${segment.timestamp}`}
+                          title={t('correctionLabel')}
+                          onClick={() => openCorrectionEditor(segment, true)}
+                        >
+                          <span className="transcript-edit-trigger-label">{t('correctionLabel')}</span>
+                        </button>
+                      </article>
+                    ))}
+                  </div>
+                  {correctionSegmentId && segments.slice(-3).some((segment) => segment.id === correctionSegmentId) && (
+                    <div className="transcript-correction-panel mobile-focus-correction-panel">
+                      <label htmlFor="mobile-segment-correction">{t('correctionLabel')}</label>
+                      <input
+                        ref={mobileHistoryCorrectionInputRef}
+                        id="mobile-segment-correction"
+                        value={correctionDraft}
+                        onChange={(event) => setCorrectionDraft(event.target.value)}
+                        onFocus={() => {
+                          shouldAutoScrollTranscriptRef.current = false;
+                          window.setTimeout(() => mobileHistoryCorrectionInputRef.current?.scrollIntoView({
+                            block: 'center',
+                            behavior: 'smooth'
+                          }), 120);
+                        }}
+                      />
+                      <div className="transcript-correction-actions">
+                        <button type="button" className="transcript-save-correction" onClick={saveCorrection}>
+                          {t('saveCorrection')}
+                        </button>
+                        <button type="button" className="transcript-mark-valid" onClick={markSegmentValid}>
+                          {t('markValid')}
+                        </button>
+                        <button type="button" onClick={closeCorrectionEditor}>{t('cancel')}</button>
+                      </div>
+                    </div>
+                  )}
+                </section>
                 <div className={'notula-box' + guideTargetClass('meeting-brief') + (isCompactCollapsed('brief') ? ' compact-collapsed' : '')}>
                   <div className="notula-header panel-head">
                     <span className="panel-head-icon is-green" aria-hidden="true"><FileText size={16} /></span>
